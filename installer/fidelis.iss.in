@@ -1,0 +1,93 @@
+; Inno Setup script for Fidelis. CMake configures this template into <build>/installer/fidelis.iss;
+; edit installer/fidelis.iss.in in the source tree, not the generated copy.
+;
+; Per-user installer: no admin rights required, installs to %USERPROFILE%\programs\fidelis,
+; adds {app}\bin to the user PATH (preserving %VAR% entries), and removes files and the PATH
+; entry cleanly on uninstall. `fidelis update` runs this silently over an existing install.
+
+[Setup]
+AppId={{8F4C2E91-7A3D-4B6E-9C15-3E8A4D2F6B90}
+AppName=Fidelis
+AppVersion=@PROJECT_VERSION@
+AppVerName=Fidelis @PROJECT_VERSION@
+AppPublisher=Giorgi Apriashvili
+AppPublisherURL=https://github.com/Giorgi-Apriashvili/Fidelis
+AppSupportURL=https://github.com/Giorgi-Apriashvili/Fidelis/issues
+DefaultDirName={%USERPROFILE}\programs\fidelis
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+ChangesEnvironment=yes
+LicenseFile=@FIDELIS_STAGE_DIR_NATIVE@\LICENSE
+OutputDir=@FIDELIS_DIST_DIR_NATIVE@
+OutputBaseFilename=fidelis-@PROJECT_VERSION@-windows-x64-setup
+UninstallDisplayName=Fidelis
+UninstallDisplayIcon={app}\bin\fidelis.exe
+SetupIconFile=@FIDELIS_ICON_NATIVE@
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+
+[Files]
+Source: "@FIDELIS_STAGE_DIR_NATIVE@\fidelis.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "@FIDELIS_STAGE_DIR_NATIVE@\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "@FIDELIS_STAGE_DIR_NATIVE@\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "@FIDELIS_STAGE_DIR_NATIVE@\assets\fidelis-icon.png"; DestDir: "{app}\assets"; Flags: ignoreversion
+
+[Registry]
+; Append bin to the user PATH only when it is not already there. expandsz keeps existing
+; %VAR% entries unexpanded. ChangesEnvironment=yes makes Inno broadcast WM_SETTINGCHANGE.
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\bin"; Check: NeedsAddPath(ExpandConstant('{app}\bin'))
+
+[UninstallDelete]
+Type: files; Name: "{app}\bin\fidelis.exe.old"
+Type: dirifempty; Name: "{app}\bin"
+Type: dirifempty; Name: "{app}\assets"
+
+[Code]
+// True when Dir is not yet an entry of the user PATH (whole-entry, case-insensitive match).
+function NeedsAddPath(Dir: string): Boolean;
+var
+  Path, Haystack, Needle: string;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path) then
+    Path := '';
+  Haystack := ';' + Uppercase(Path) + ';';
+  Needle := Uppercase(RemoveBackslash(Dir));
+  Result := (Pos(';' + Needle + ';', Haystack) = 0) and (Pos(';' + Needle + '\;', Haystack) = 0);
+end;
+
+// Remove Dir from the user PATH, keeping every other entry byte for byte.
+procedure RemoveFromUserPath(Dir: string);
+var
+  Path, Haystack, Needle: string;
+  P: Integer;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path) then
+    exit;
+  Haystack := ';' + Uppercase(Path) + ';';
+  Needle := ';' + Uppercase(RemoveBackslash(Dir)) + ';';
+  P := Pos(Needle, Haystack);
+  if P = 0 then
+  begin
+    Needle := ';' + Uppercase(RemoveBackslash(Dir)) + '\;';
+    P := Pos(Needle, Haystack);
+  end;
+  if P = 0 then
+    exit;
+  Path := ';' + Path + ';';
+  Delete(Path, P, Length(Needle) - 1);
+  if (Length(Path) > 0) and (Path[1] = ';') then
+    Delete(Path, 1, 1);
+  if (Length(Path) > 0) and (Path[Length(Path)] = ';') then
+    Delete(Path, Length(Path), 1);
+  RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Path);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RemoveFromUserPath(ExpandConstant('{app}\bin'));
+end;

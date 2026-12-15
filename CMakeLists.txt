@@ -9,6 +9,15 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+  if(WIN32)
+    set(CMAKE_INSTALL_PREFIX "$ENV{USERPROFILE}/programs/fidelis" CACHE PATH "Install prefix" FORCE)
+  else()
+    set(CMAKE_INSTALL_PREFIX "$ENV{HOME}/.local" CACHE PATH "Install prefix" FORCE)
+  endif()
+endif()
+file(TO_CMAKE_PATH "${CMAKE_INSTALL_PREFIX}" CMAKE_INSTALL_PREFIX)
+
 find_package(Vulkan REQUIRED)
 
 add_library(fidelis_compile_opts INTERFACE)
@@ -48,3 +57,81 @@ add_subdirectory(libs/fidelis-compute)
 add_subdirectory(libs/fidelis-grading)
 add_subdirectory(apps/fidelis-cli)
 add_subdirectory(tests)
+
+install(FILES README.md LICENSE DESTINATION .)
+install(FILES assets/fidelis-icon.png DESTINATION assets)
+
+if(WIN32)
+  option(FIDELIS_INSTALL_ADD_TO_PATH "On install, add <prefix>/bin to the user PATH" ON)
+  if(FIDELIS_INSTALL_ADD_TO_PATH)
+    install(CODE "
+      execute_process(
+        COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+                -File \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/add_to_user_path.ps1\"
+                -Directory \"\${CMAKE_INSTALL_PREFIX}/bin\"
+        RESULT_VARIABLE fidelis_path_rc
+        OUTPUT_VARIABLE fidelis_path_out
+        ERROR_VARIABLE fidelis_path_err)
+      string(STRIP \"\${fidelis_path_out}\${fidelis_path_err}\" fidelis_path_msg)
+      if(NOT fidelis_path_rc EQUAL 0)
+        message(WARNING \"could not update the user PATH: \${fidelis_path_msg}\")
+      else()
+        message(STATUS \"\${fidelis_path_msg}\")
+      endif()
+    ")
+  endif()
+
+  set(FIDELIS_DIST_DIR "${CMAKE_BINARY_DIR}/dist")
+  set(FIDELIS_STAGE_DIR "${FIDELIS_DIST_DIR}/stage")
+  set(FIDELIS_ZIP "${FIDELIS_DIST_DIR}/fidelis-${PROJECT_VERSION}-windows-x64.zip")
+
+  file(TO_NATIVE_PATH "${FIDELIS_DIST_DIR}" FIDELIS_DIST_DIR_NATIVE)
+  file(TO_NATIVE_PATH "${FIDELIS_STAGE_DIR}" FIDELIS_STAGE_DIR_NATIVE)
+  file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/assets/fidelis.ico" FIDELIS_ICON_NATIVE)
+  configure_file(installer/fidelis.iss.in "${CMAKE_BINARY_DIR}/installer/fidelis.iss" @ONLY)
+
+  find_program(FIDELIS_ISCC NAMES iscc ISCC
+    PATHS "C:/Program Files (x86)/Inno Setup 6"
+          "$ENV{ProgramFiles}/Inno Setup 6"
+          "$ENV{LOCALAPPDATA}/Programs/Inno Setup 6"
+    DOC "Inno Setup compiler (ISCC.exe); enables the installer half of the dist target")
+
+  set(FIDELIS_STAGED
+    "${FIDELIS_STAGE_DIR}/fidelis.exe"
+    "${FIDELIS_STAGE_DIR}/README.md"
+    "${FIDELIS_STAGE_DIR}/LICENSE"
+    "${FIDELIS_STAGE_DIR}/assets/fidelis-icon.png")
+  add_custom_command(OUTPUT ${FIDELIS_STAGED}
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${FIDELIS_STAGE_DIR}/assets"
+    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:fidelis>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+            "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+            "${FIDELIS_STAGE_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/assets/fidelis-icon.png"
+            "${FIDELIS_STAGE_DIR}/assets"
+    DEPENDS fidelis "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+            "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/fidelis-icon.png"
+    COMMENT "Staging Fidelis release files"
+    VERBATIM)
+  add_custom_command(OUTPUT "${FIDELIS_ZIP}"
+    COMMAND ${CMAKE_COMMAND} -E tar cf "${FIDELIS_ZIP}" --format=zip --
+            fidelis.exe README.md LICENSE assets/fidelis-icon.png
+    WORKING_DIRECTORY "${FIDELIS_STAGE_DIR}"
+    DEPENDS ${FIDELIS_STAGED}
+    COMMENT "Packing ${FIDELIS_ZIP}"
+    VERBATIM)
+  add_custom_target(dist DEPENDS "${FIDELIS_ZIP}")
+
+  if(FIDELIS_ISCC)
+    add_custom_command(TARGET dist POST_BUILD
+      COMMAND "${FIDELIS_ISCC}" /Q "${CMAKE_BINARY_DIR}/installer/fidelis.iss"
+      COMMENT "Building Inno Setup installer into ${FIDELIS_DIST_DIR}"
+      VERBATIM)
+  else()
+    add_custom_command(TARGET dist POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E echo
+              "dist: Inno Setup (ISCC.exe) not found, installer skipped; zip written to ${FIDELIS_DIST_DIR}"
+      VERBATIM)
+  endif()
+endif()
