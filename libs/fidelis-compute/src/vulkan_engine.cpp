@@ -6,6 +6,10 @@
 
 #include <vulkan/vulkan.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -352,6 +356,10 @@ bool VulkanComputeEngine::is_available() const noexcept { return impl_ && impl_-
 std::string VulkanComputeEngine::device_name() const { return impl_ ? impl_->dev_name : "None"; }
 
 std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
+#ifdef _WIN32
+  static const bool kHasVulkanLoader = (LoadLibraryW(L"vulkan-1.dll") != nullptr);
+  if (!kHasVulkanLoader) return nullptr;
+#endif
   auto im = std::make_unique<Impl>();
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName = "Fidelis"; app.apiVersion = VK_API_VERSION_1_3;

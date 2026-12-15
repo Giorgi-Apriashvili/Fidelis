@@ -10,6 +10,9 @@ jobs:
   build:
     name: ${{ matrix.preset }}
     runs-on: windows-latest
+    env:
+      VULKAN_SDK_VERSION: 1.4.363.1
+      VULKAN_SDK: C:\VulkanSDK\1.4.363.1
     strategy:
       fail-fast: false
       matrix:
@@ -66,19 +69,30 @@ jobs:
           Write-Output "using clang-cl $($best.Version) from $($best.Dir) (the STL wants Clang $need or newer)"
           Add-Content -Path $env:GITHUB_PATH -Value $best.Dir
 
-      # Full LunarG Vulkan SDK provides headers, vulkan-1.lib, and glslc.exe for SPIR-V shaders.
-      - name: Install Vulkan SDK
-        uses: humbletim/install-vulkan-sdk@v1.2
+      # LunarG Vulkan SDK (Qt IFW silent CLI) provides headers, vulkan-1.lib, and glslc.exe.
+      - name: Vulkan SDK cache
+        uses: actions/cache@v4
         with:
-          version: latest
-          cache: true
+          path: C:\VulkanSDK\1.4.363.1
+          key: vulkan-sdk-win64-${{ env.VULKAN_SDK_VERSION }}
 
-      - name: Verify Vulkan SDK tools
+      - name: Install Vulkan SDK
+        timeout-minutes: 15
         shell: pwsh
         run: |
-          if (-not (Test-Path "$env:VULKAN_SDK\Bin\glslc.exe")) { throw "glslc.exe missing in $env:VULKAN_SDK" }
-          if (-not (Test-Path "$env:VULKAN_SDK\Lib\vulkan-1.lib")) { throw "vulkan-1.lib missing in $env:VULKAN_SDK" }
-          glslc --version
+          if (-not (Test-Path "$env:VULKAN_SDK\Lib\vulkan-1.lib") -or -not (Test-Path "$env:VULKAN_SDK\Bin\glslc.exe")) {
+            $vkExe = Join-Path $env:RUNNER_TEMP "vulkan_sdk-$env:VULKAN_SDK_VERSION.exe"
+            Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkan_sdk.exe?Human=true" -OutFile $vkExe
+            $proc = Start-Process -Wait -PassThru -FilePath $vkExe -ArgumentList '--root', $env:VULKAN_SDK, '--accept-licenses', '--default-answer', '--confirm-command', 'install'
+            Remove-Item -Force $vkExe -ErrorAction SilentlyContinue
+            if ($proc.ExitCode -ne 0) { throw "Vulkan SDK installer exited with code $($proc.ExitCode)" }
+          }
+          foreach ($rel in 'Bin\glslc.exe', 'Lib\vulkan-1.lib', 'Include\vulkan\vulkan.h') {
+            $full = Join-Path $env:VULKAN_SDK $rel
+            if (-not (Test-Path $full)) { throw "Missing expected Vulkan SDK file: $full" }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:VULKAN_SDK\Bin"
+          & "$env:VULKAN_SDK\Bin\glslc.exe" --version
 
       # FFmpeg and AviSynth+ 3.7.3 runtime DLL enable live container and .avs CTest suites.
       - name: Install runtime test dependencies (FFmpeg + AviSynth+)

@@ -59,7 +59,7 @@
       "inherits": "ci-base",
       "cacheVariables": {
         "CMAKE_CXX_COMPILER": "clang-cl",
-        "CMAKE_LINKER": "lld-link",
+        "CMAKE_LINKER_TYPE": "LLD",
         "CMAKE_RC_COMPILER": "llvm-rc",
         "CMAKE_BUILD_TYPE": "Release"
       }
