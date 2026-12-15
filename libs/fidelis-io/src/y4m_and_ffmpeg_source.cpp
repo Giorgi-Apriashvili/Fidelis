@@ -147,8 +147,9 @@ class FfmpegStreamSource final : public IVideoSource {
   static std::expected<std::unique_ptr<IVideoSource>, std::string> open(
       const std::filesystem::path& path) {
     auto abs = std::filesystem::absolute(path).string();
-    std::string probe_cmd = "ffprobe -v quiet -print_format json -show_streams -select_streams v:0 " +
-                            quote_cmd(abs);
+    std::string probe_cmd =
+        "ffprobe -v quiet -print_format json -show_format -show_streams -select_streams v:0 " +
+        quote_cmd(abs);
     std::string j = run_pipe_text(probe_cmd);
     core::VideoMetadata m;
     m.width = extract_json_int(j, "width");
@@ -162,6 +163,7 @@ class FfmpegStreamSource final : public IVideoSource {
       m.fps_den = static_cast<uint32_t>(std::stoul(fps_s.substr(sl + 1)));
     }
     m.num_frames = extract_json_int(j, "nb_frames", 0);
+    if (m.num_frames <= 0) m.num_frames = extract_json_int(j, "NUMBER_OF_FRAMES", 0);
     if (m.num_frames <= 0) {
       auto dur = extract_json_str(j, "duration");
       if (!dur.empty()) {

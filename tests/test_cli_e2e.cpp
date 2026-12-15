@@ -129,6 +129,7 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
                           enc_mid.string() + "\" \"" + enc_hi.string() + "\" \"" +
                           enc_lo.string() + "\" --json \"" + rep_json.string() + "\" --log --no-progress";
   auto [rc_chk, out_chk] = run_cmd_capture(check_cmd);
+  if (rc_chk != 0) std::cerr << out_chk << "\n";
   REQUIRE(rc_chk == 0);
   REQUIRE(fs::exists(rep_json));
   REQUIRE(fs::exists(default_log));
@@ -208,6 +209,14 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
     s_hi_auto = extract_score_for_encode(buf2.str(), "enc_high.mkv");
   }
   REQUIRE_NEAR(s_hi_auto, s_hi, 1.5);
+
+  // 4. Verify explicit --decoder ffmpeg MKV grading works end-to-end across batches
+  std::string ff_cmd = "\"" + cli.string() + "\" check \"" + src_mkv.string() + "\" \"" +
+                       enc_hi.string() + "\" --decoder ffmpeg --no-progress";
+  auto [rc_ff, out_ff] = run_cmd_capture(ff_cmd);
+  if (rc_ff != 0) std::cerr << out_ff << "\n";
+  REQUIRE(rc_ff == 0);
+  REQUIRE(out_ff.find("FFmpeg Stream") != std::string::npos);
 
   fs::remove_all(dir);
 }

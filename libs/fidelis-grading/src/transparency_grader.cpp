@@ -224,6 +224,7 @@ struct EncodeRuntime {
 
 struct RawDecodeBatch {
   int count = 0;
+  bool hit_eof = false;
   std::vector<int> frame_indices;
   std::vector<core::PlanarFrame> src_frames;
   std::vector<std::vector<core::PlanarFrame>> enc_frames;
@@ -239,8 +240,10 @@ struct RawDecodeBatch {
 
 void decode_raw_batch(RawDecodeBatch& dst, io::IVideoSource& source,
                       const std::vector<EncodeRuntime>& runtimes,
-                      int start_f, int stride, int end_f, int max_count, bool parallel_io) {
+                      int start_f, int stride, int end_f, int max_count,
+                      bool parallel_io, int already_decoded) {
   dst.count = 0;
+  dst.hit_eof = false;
   dst.error.clear();
   int n = 0;
   for (int f = start_f; f < end_f && n < max_count; f += stride) {
@@ -249,10 +252,18 @@ void decode_raw_batch(RawDecodeBatch& dst, io::IVideoSource& source,
   if (n == 0) return;
 
   std::vector<std::string> stream_errs(1 + runtimes.size());
+  int src_got = 0;
+  std::vector<int> enc_got(runtimes.size(), 0);
   auto read_src = [&]() {
     for (int i = 0; i < n; ++i) {
-      if (auto r = source.read_frame(dst.frame_indices[static_cast<size_t>(i)],
-                                     dst.src_frames[static_cast<size_t>(i)]); !r.has_value()) {
+      auto r = source.read_frame(dst.frame_indices[static_cast<size_t>(i)],
+                                 dst.src_frames[static_cast<size_t>(i)]);
+      if (r.has_value()) {
+        ++src_got;
+      } else if (!source.is_random_access() && r.error().find("EOF") != std::string::npos &&
+                 (already_decoded + i) > 0) {
+        break;
+      } else {
         stream_errs[0] = "Source read failed: " + r.error();
         return;
       }
@@ -263,7 +274,13 @@ void decode_raw_batch(RawDecodeBatch& dst, io::IVideoSource& source,
     const int max_ef = rt.source->metadata().num_frames - 1;
     for (int i = 0; i < n; ++i) {
       const int ef = std::clamp(dst.frame_indices[static_cast<size_t>(i)] + rt.align.encode_frame_offset, 0, max_ef);
-      if (auto r = rt.source->read_frame(ef, dst.enc_frames[e][static_cast<size_t>(i)]); !r.has_value()) {
+      auto r = rt.source->read_frame(ef, dst.enc_frames[e][static_cast<size_t>(i)]);
+      if (r.has_value()) {
+        ++enc_got[e];
+      } else if (!rt.source->is_random_access() && r.error().find("EOF") != std::string::npos &&
+                 (already_decoded + i) > 0) {
+        break;
+      } else {
         stream_errs[1 + e] = std::format("[{}] Frame {} read failed: {}", rt.name, ef, r.error());
         return;
       }
@@ -283,7 +300,10 @@ void decode_raw_batch(RawDecodeBatch& dst, io::IVideoSource& source,
   for (const auto& err : stream_errs) {
     if (!err.empty()) { dst.error = err; return; }
   }
-  dst.count = n;
+  int common_got = src_got;
+  for (int g : enc_got) common_got = std::min(common_got, g);
+  dst.count = common_got;
+  dst.hit_eof = (common_got < n);
 }
 
 }  // namespace
@@ -370,8 +390,9 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
   const bool parallel_io = (pool.num_threads() > 1);
 
   int next_start_f = start_f;
-  decode_raw_batch(raw_bufs[0], source, runtimes, next_start_f, stride, end_f, batch_size, parallel_io);
-  next_start_f += raw_bufs[0].count * stride;
+  decode_raw_batch(raw_bufs[0], source, runtimes, next_start_f, stride, end_f, batch_size, parallel_io, 0);
+  if (raw_bufs[0].hit_eof) next_start_f = end_f;
+  else next_start_f += raw_bufs[0].count * stride;
 
   int cur_buf = 0;
   int total_prev = 0;
@@ -386,11 +407,13 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
     std::future<void> prefetch_fut;
     if (next_start_f < end_f) {
       int pf_start = next_start_f;
-      prefetch_fut = std::async(std::launch::async, [&, nxt_buf, pf_start]() {
-        decode_raw_batch(raw_bufs[nxt_buf], source, runtimes, pf_start, stride, end_f, batch_size, parallel_io);
+      int pf_done = total_prev + count;
+      prefetch_fut = std::async(std::launch::async, [&, nxt_buf, pf_start, pf_done]() {
+        decode_raw_batch(raw_bufs[nxt_buf], source, runtimes, pf_start, stride, end_f, batch_size, parallel_io, pf_done);
       });
     } else {
       raw_bufs[nxt_buf].count = 0;
+      raw_bufs[nxt_buf].hit_eof = false;
       raw_bufs[nxt_buf].error.clear();
     }
 
@@ -590,7 +613,8 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
 
     if (prefetch_fut.valid()) {
       prefetch_fut.get();
-      next_start_f += raw_bufs[nxt_buf].count * stride;
+      if (raw_bufs[nxt_buf].hit_eof) next_start_f = end_f;
+      else next_start_f += raw_bufs[nxt_buf].count * stride;
     }
     cur_buf = nxt_buf;
   }
