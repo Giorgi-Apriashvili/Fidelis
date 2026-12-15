@@ -86,3 +86,41 @@ FIDELIS_TEST(hdr_pq_and_hlg_hooks_and_dkl_nits) {
   REQUIRE_NEAR(dkl.row(0, 0)[0], 100.0f, 0.5f);  // White peak ~100 cd/m^2
   REQUIRE_NEAR(dkl.row(0, 0)[15], 100.0f, 0.5f);
 }
+
+FIDELIS_TEST(fast_cbrt_ps_and_avx2_yuv420_precision) {
+  alignas(32) float in[8] = {0.0001f, 0.0038f, 0.05f, 0.25f, 1.0f, 3.7f, 12.5f, 50.0f};
+  alignas(32) float out[8];
+  _mm256_store_ps(out, fast_cbrt_ps(_mm256_load_ps(in)));
+  for (int i = 0; i < 8; ++i) REQUIRE_NEAR(out[i], std::cbrtf(in[i]), 2e-6);
+
+  PlanarFrame f8, f10;
+  f8.allocate(64, 16, PixelFormat::YUV420, SampleType::UInt8, 8);
+  f10.allocate(64, 16, PixelFormat::YUV420, SampleType::UInt16, 10);
+  for (int y = 0; y < 16; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      uint8_t yv = static_cast<uint8_t>(16 + (x * 3) % 210);
+      f8.data(0)[y * f8.stride(0) + x] = yv;
+      reinterpret_cast<uint16_t*>(f10.data(0) + y * f10.stride(0))[x] = static_cast<uint16_t>(yv << 2);
+    }
+  }
+  for (int y = 0; y < 8; ++y) {
+    for (int x = 0; x < 32; ++x) {
+      uint8_t u = static_cast<uint8_t>(90 + x * 2), v = static_cast<uint8_t>(160 - x * 2);
+      f8.data(1)[y * f8.stride(1) + x] = u; f8.data(2)[y * f8.stride(2) + x] = v;
+      reinterpret_cast<uint16_t*>(f10.data(1) + y * f10.stride(1))[x] = static_cast<uint16_t>(u << 2);
+      reinterpret_cast<uint16_t*>(f10.data(2) + y * f10.stride(2))[x] = static_cast<uint16_t>(v << 2);
+    }
+  }
+  VideoMetadata m8;
+  m8.width = 64; m8.height = 16; m8.matrix = ColorMatrix::BT709;
+  m8.transfer = ColorTransfer::BT709; m8.range = ColorRange::Limited;
+  VideoMetadata m10 = m8; m10.sample_type = SampleType::UInt16; m10.bit_depth = 10;
+  Image3F r8, r10;
+  convert_to_linear_rgb(f8, m8, r8);
+  convert_to_linear_rgb(f10, m10, r10);
+  for (int y = 0; y < 16; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      for (int c = 0; c < 3; ++c) REQUIRE_NEAR(r8.row(c, y)[x], r10.row(c, y)[x], 2e-4);
+    }
+  }
+}

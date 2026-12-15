@@ -4,8 +4,21 @@
 
 #include <array>
 #include <cstddef>
+#include <immintrin.h>
 
 namespace fidelis::color {
+
+// Fast AVX2 cube-root for positive x > 0 (~23-bit float accuracy via 2 Newton steps).
+inline __m256 fast_cbrt_ps(__m256 x) noexcept {
+  const __m256 third = _mm256_set1_ps(1.0f / 3.0f);
+  const __m256 two = _mm256_set1_ps(2.0f);
+  __m256 fi = _mm256_cvtepi32_ps(_mm256_castps_si256(x));
+  __m256 y = _mm256_castsi256_ps(_mm256_cvtps_epi32(
+      _mm256_fmadd_ps(fi, third, _mm256_set1_ps(709958130.0f))));
+  y = _mm256_mul_ps(third, _mm256_fmadd_ps(two, y, _mm256_div_ps(x, _mm256_mul_ps(y, y))));
+  y = _mm256_mul_ps(third, _mm256_fmadd_ps(two, y, _mm256_div_ps(x, _mm256_mul_ps(y, y))));
+  return y;
+}
 
 class Image3F {
  public:

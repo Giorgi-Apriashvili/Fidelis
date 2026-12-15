@@ -98,16 +98,71 @@ inline float read_sample(const uint8_t* row, int x, core::SampleType st) noexcep
   return 0.0f;
 }
 
-inline float apply_transfer(float v, core::ColorTransfer tf) noexcept {
+constexpr int kLutN = 4096;
+
+const float* get_eotf_lut(core::ColorTransfer tf) noexcept {
+  auto build = [](float (*fn)(float) noexcept) {
+    std::array<float, kLutN + 2> t{};
+    for (int i = 0; i <= kLutN; ++i) t[i] = fn(static_cast<float>(i) / kLutN);
+    t[kLutN + 1] = t[kLutN];
+    return t;
+  };
+  static const auto kBt1886 = build(eotf_bt1886);
+  static const auto kSrgb = build(eotf_srgb);
+  static const auto kPq = build(eotf_pq_st2084);
+  static const auto kHlg = build(eotf_hlg);
   switch (tf) {
-    case core::ColorTransfer::Linear: return std::max(v, 0.0f);
-    case core::ColorTransfer::SRGB: return eotf_srgb(v);
-    case core::ColorTransfer::PQ_HDR10: return eotf_pq_st2084(v);
-    case core::ColorTransfer::HLG: return eotf_hlg(v);
+    case core::ColorTransfer::Linear: return nullptr;
+    case core::ColorTransfer::SRGB: return kSrgb.data();
+    case core::ColorTransfer::PQ_HDR10: return kPq.data();
+    case core::ColorTransfer::HLG: return kHlg.data();
     case core::ColorTransfer::BT709:
     case core::ColorTransfer::Unspecified:
-    default: return eotf_bt1886(v);
+    default: return kBt1886.data();
   }
+}
+
+inline float eval_eotf_lut(const float* lut, float v) noexcept {
+  if (!lut) return std::max(v, 0.0f);
+  const float pos = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(kLutN);
+  const int idx = static_cast<int>(pos);
+  const float frac = pos - static_cast<float>(idx);
+  return lut[idx] + frac * (lut[idx + 1] - lut[idx]);
+}
+
+inline __m256 eval_eotf_lut_ps(const float* lut, __m256 v) noexcept {
+  const __m256 vzero = _mm256_setzero_ps();
+  if (!lut) return _mm256_max_ps(v, vzero);
+  const __m256 vc = _mm256_min_ps(_mm256_max_ps(v, vzero), _mm256_set1_ps(1.0f));
+  const __m256 pos = _mm256_mul_ps(vc, _mm256_set1_ps(static_cast<float>(kLutN)));
+  const __m256i idx = _mm256_cvttps_epi32(pos);
+  const __m256 frac = _mm256_sub_ps(pos, _mm256_cvtepi32_ps(idx));
+  const __m256 y0 = _mm256_i32gather_ps(lut, idx, 4);
+  const __m256 y1 = _mm256_i32gather_ps(lut + 1, idx, 4);
+  return _mm256_fmadd_ps(frac, _mm256_sub_ps(y1, y0), y0);
+}
+
+inline __m256 load_4_to_8_chroma_u8(const uint8_t* p, int cx) noexcept {
+  const __m128i raw0 = _mm_cvtsi32_si128(*reinterpret_cast<const int*>(p + cx));
+  const __m128i raw1 = _mm_cvtsi32_si128(*reinterpret_cast<const int*>(p + cx + 1));
+  const __m128 c0 = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(raw0));
+  const __m128 c1 = _mm_cvtepi32_ps(_mm_cvtepu8_epi32(raw1));
+  const __m128 mid = _mm_mul_ps(_mm_set1_ps(0.5f), _mm_add_ps(c0, c1));
+  const __m128 lo = _mm_unpacklo_ps(c0, mid);  // [c0, (c0+c1)/2, c1, (c1+c2)/2]
+  const __m128 hi = _mm_unpackhi_ps(c0, mid);  // [c2, (c2+c3)/2, c3, (c3+c4)/2]
+  return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+}
+
+inline __m256 load_4_to_8_chroma_u16(const uint8_t* p, int cx) noexcept {
+  const auto* u16 = reinterpret_cast<const uint16_t*>(p) + cx;
+  const __m128i raw0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(u16));
+  const __m128i raw1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(u16 + 1));
+  const __m128 c0 = _mm_cvtepi32_ps(_mm_cvtepu16_epi32(raw0));
+  const __m128 c1 = _mm_cvtepi32_ps(_mm_cvtepu16_epi32(raw1));
+  const __m128 mid = _mm_mul_ps(_mm_set1_ps(0.5f), _mm_add_ps(c0, c1));
+  const __m128 lo = _mm_unpacklo_ps(c0, mid);
+  const __m128 hi = _mm_unpackhi_ps(c0, mid);
+  return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
 }
 
 struct MatrixCoeffs {
@@ -150,6 +205,7 @@ void convert_to_linear_rgb(const core::PlanarFrame& src, const core::VideoMetada
 
   const auto fmt = src.format();
   const auto tf = meta.transfer;
+  const float* lut = get_eotf_lut(tf);
 
   if (fmt == core::PixelFormat::PlanarRGB || fmt == core::PixelFormat::Gray) {
     for (int y = 0; y < h; ++y) {
@@ -167,9 +223,9 @@ void convert_to_linear_rgb(const core::PlanarFrame& src, const core::VideoMetada
         const float b = (fmt == core::PixelFormat::Gray)
                             ? r
                             : std::clamp((read_sample(p2, x, st) - y_off) * y_scale, 0.0f, 1.0f);
-        dst_r[x] = apply_transfer(r, tf);
-        dst_g[x] = apply_transfer(g, tf);
-        dst_b[x] = apply_transfer(b, tf);
+        dst_r[x] = eval_eotf_lut(lut, r);
+        dst_g[x] = eval_eotf_lut(lut, g);
+        dst_b[x] = eval_eotf_lut(lut, b);
       }
     }
     return;
@@ -181,19 +237,20 @@ void convert_to_linear_rgb(const core::PlanarFrame& src, const core::VideoMetada
   const bool sub_x = (fmt == core::PixelFormat::YUV420 || fmt == core::PixelFormat::YUV422);
   const bool sub_y = (fmt == core::PixelFormat::YUV420);
 
+  const __m256 vy_off = _mm256_set1_ps(y_off), vy_sc = _mm256_set1_ps(y_scale);
+  const __m256 vc_off = _mm256_set1_ps(c_off), vc_sc = _mm256_set1_ps(c_scale);
+  const __m256 vrv = _mm256_set1_ps(mat.rv), vgu = _mm256_set1_ps(mat.gu);
+  const __m256 vgv = _mm256_set1_ps(mat.gv), vbu = _mm256_set1_ps(mat.bu);
+  const __m256 vzero = _mm256_setzero_ps(), vone = _mm256_set1_ps(1.0f);
+
   for (int y = 0; y < h; ++y) {
     const uint8_t* y_row = src.data(0) + static_cast<size_t>(y) * src.stride(0);
     int cy0 = sub_y ? (y >> 1) : y;
     int cy1 = cy0;
     float wy = 0.0f;
     if (sub_y) {
-      if ((y & 1) == 0) {
-        cy1 = std::max(cy0 - 1, 0);
-        wy = 0.25f;
-      } else {
-        cy1 = std::min(cy0 + 1, ch - 1);
-        wy = 0.25f;
-      }
+      cy1 = ((y & 1) == 0) ? std::max(cy0 - 1, 0) : std::min(cy0 + 1, ch - 1);
+      wy = 0.25f;
     }
     const uint8_t* u0 = src.data(1) + static_cast<size_t>(cy0) * src.stride(1);
     const uint8_t* u1 = src.data(1) + static_cast<size_t>(cy1) * src.stride(1);
@@ -204,7 +261,37 @@ void convert_to_linear_rgb(const core::PlanarFrame& src, const core::VideoMetada
     float* dst_g = out_rgb.row(1, y);
     float* dst_b = out_rgb.row(2, y);
 
-    for (int x = 0; x < w; ++x) {
+    int x = 0;
+    if (sub_x && (st == core::SampleType::UInt8 || st == core::SampleType::UInt16)) {
+      const __m256 vwy = _mm256_set1_ps(wy);
+      const __m256 v1wy = _mm256_set1_ps(1.0f - wy);
+      const int avx_end = std::min(w - 7, (cw - 4) * 2);
+      for (; x < avx_end; x += 8) {
+        const int cx = x >> 1;
+        __m256 vy, ua, ub, va, vb;
+        if (st == core::SampleType::UInt8) {
+          vy = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(y_row + x))));
+          ua = load_4_to_8_chroma_u8(u0, cx); ub = load_4_to_8_chroma_u8(u1, cx);
+          va = load_4_to_8_chroma_u8(v0, cx); vb = load_4_to_8_chroma_u8(v1, cx);
+        } else {
+          const auto* y16 = reinterpret_cast<const uint16_t*>(y_row) + x;
+          vy = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(y16))));
+          ua = load_4_to_8_chroma_u16(u0, cx); ub = load_4_to_8_chroma_u16(u1, cx);
+          va = load_4_to_8_chroma_u16(v0, cx); vb = load_4_to_8_chroma_u16(v1, cx);
+        }
+        const __m256 yf = _mm256_mul_ps(_mm256_sub_ps(vy, vy_off), vy_sc);
+        const __m256 uf = _mm256_mul_ps(_mm256_sub_ps(_mm256_fmadd_ps(vwy, ub, _mm256_mul_ps(v1wy, ua)), vc_off), vc_sc);
+        const __m256 vf = _mm256_mul_ps(_mm256_sub_ps(_mm256_fmadd_ps(vwy, vb, _mm256_mul_ps(v1wy, va)), vc_off), vc_sc);
+        const __m256 vr = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(vrv, vf, yf), vzero), vone);
+        const __m256 vg = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(vgv, vf, _mm256_fmadd_ps(vgu, uf, yf)), vzero), vone);
+        const __m256 vb_c = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(vbu, uf, yf), vzero), vone);
+        _mm256_store_ps(dst_r + x, eval_eotf_lut_ps(lut, vr));
+        _mm256_store_ps(dst_g + x, eval_eotf_lut_ps(lut, vg));
+        _mm256_store_ps(dst_b + x, eval_eotf_lut_ps(lut, vb_c));
+      }
+    }
+
+    for (; x < w; ++x) {
       const float yf = (read_sample(y_row, x, st) - y_off) * y_scale;
       float uf = 0.0f, vf = 0.0f;
       if (!sub_x) {
@@ -226,9 +313,9 @@ void convert_to_linear_rgb(const core::PlanarFrame& src, const core::VideoMetada
       const float r = std::clamp(yf + mat.rv * vf, 0.0f, 1.0f);
       const float g = std::clamp(yf + mat.gu * uf + mat.gv * vf, 0.0f, 1.0f);
       const float b = std::clamp(yf + mat.bu * uf, 0.0f, 1.0f);
-      dst_r[x] = apply_transfer(r, tf);
-      dst_g[x] = apply_transfer(g, tf);
-      dst_b[x] = apply_transfer(b, tf);
+      dst_r[x] = eval_eotf_lut(lut, r);
+      dst_g[x] = eval_eotf_lut(lut, g);
+      dst_b[x] = eval_eotf_lut(lut, b);
     }
   }
 }
@@ -242,17 +329,18 @@ void linear_rgb_to_xyb(const Image3F& linear_rgb, Image3F& out_xyb) {
   constexpr float kCbrtBias = 0.15595420054924863f;
 
   const __m256 v_bias = _mm256_set1_ps(kBias);
-  const __m256 v_zero = _mm256_setzero_ps();
-  const __m256 v_l0 = _mm256_set1_ps(0.30f);
-  const __m256 v_l1 = _mm256_set1_ps(0.622f);
-  const __m256 v_l2 = _mm256_set1_ps(0.078f);
-  const __m256 v_m0 = _mm256_set1_ps(0.23f);
-  const __m256 v_m1 = _mm256_set1_ps(0.692f);
-  const __m256 v_s0 = _mm256_set1_ps(0.24342268924547819f);
-  const __m256 v_s1 = _mm256_set1_ps(0.20476744424496821f);
+  const __m256 v_cbias = _mm256_set1_ps(kCbrtBias);
+  const __m256 v_min = _mm256_set1_ps(1e-7f);
+  const __m256 v_half = _mm256_set1_ps(0.5f);
+  const __m256 v_14 = _mm256_set1_ps(14.0f);
+  const __m256 v_042 = _mm256_set1_ps(0.42f);
+  const __m256 v_001 = _mm256_set1_ps(0.01f);
+  const __m256 v_055 = _mm256_set1_ps(0.55f);
+  const __m256 v_l0 = _mm256_set1_ps(0.30f), v_l1 = _mm256_set1_ps(0.622f), v_l2 = _mm256_set1_ps(0.078f);
+  const __m256 v_m0 = _mm256_set1_ps(0.23f), v_m1 = _mm256_set1_ps(0.692f);
+  const __m256 v_s0 = _mm256_set1_ps(0.24342268924547819f), v_s1 = _mm256_set1_ps(0.20476744424496821f);
   const __m256 v_s2 = _mm256_set1_ps(0.55180986650955360f);
 
-  alignas(32) float l_buf[8], m_buf[8], s_buf[8];
   for (int y = 0; y < h; ++y) {
     const float* r = linear_rgb.row(0, y);
     const float* g = linear_rgb.row(1, y);
@@ -266,22 +354,17 @@ void linear_rgb_to_xyb(const Image3F& linear_rgb, Image3F& out_xyb) {
       const __m256 vr = _mm256_load_ps(r + x);
       const __m256 vg = _mm256_load_ps(g + x);
       const __m256 vb = _mm256_load_ps(b + x);
-      const __m256 vl = _mm256_max_ps(v_zero, _mm256_fmadd_ps(v_l0, vr, _mm256_fmadd_ps(v_l1, vg, _mm256_fmadd_ps(v_l2, vb, v_bias))));
-      const __m256 vm = _mm256_max_ps(v_zero, _mm256_fmadd_ps(v_m0, vr, _mm256_fmadd_ps(v_m1, vg, _mm256_fmadd_ps(v_l2, vb, v_bias))));
-      const __m256 vs = _mm256_max_ps(v_zero, _mm256_fmadd_ps(v_s0, vr, _mm256_fmadd_ps(v_s1, vg, _mm256_fmadd_ps(v_s2, vb, v_bias))));
-      _mm256_store_ps(l_buf, vl);
-      _mm256_store_ps(m_buf, vm);
-      _mm256_store_ps(s_buf, vs);
-      for (int i = 0; i < 8; ++i) {
-        const float lg = std::cbrtf(l_buf[i]) - kCbrtBias;
-        const float mg = std::cbrtf(m_buf[i]) - kCbrtBias;
-        const float sg = std::cbrtf(s_buf[i]) - kCbrtBias;
-        const float x_raw = 0.5f * (lg - mg);
-        const float y_raw = 0.5f * (lg + mg);
-        ox[x + i] = x_raw * 14.0f + 0.42f;
-        oy[x + i] = y_raw + 0.01f;
-        ob[x + i] = (sg - y_raw) + 0.55f;
-      }
+      const __m256 vl = _mm256_max_ps(v_min, _mm256_fmadd_ps(v_l0, vr, _mm256_fmadd_ps(v_l1, vg, _mm256_fmadd_ps(v_l2, vb, v_bias))));
+      const __m256 vm = _mm256_max_ps(v_min, _mm256_fmadd_ps(v_m0, vr, _mm256_fmadd_ps(v_m1, vg, _mm256_fmadd_ps(v_l2, vb, v_bias))));
+      const __m256 vs = _mm256_max_ps(v_min, _mm256_fmadd_ps(v_s0, vr, _mm256_fmadd_ps(v_s1, vg, _mm256_fmadd_ps(v_s2, vb, v_bias))));
+      const __m256 lg = _mm256_sub_ps(fast_cbrt_ps(vl), v_cbias);
+      const __m256 mg = _mm256_sub_ps(fast_cbrt_ps(vm), v_cbias);
+      const __m256 sg = _mm256_sub_ps(fast_cbrt_ps(vs), v_cbias);
+      const __m256 x_raw = _mm256_mul_ps(v_half, _mm256_sub_ps(lg, mg));
+      const __m256 y_raw = _mm256_mul_ps(v_half, _mm256_add_ps(lg, mg));
+      _mm256_store_ps(ox + x, _mm256_fmadd_ps(x_raw, v_14, v_042));
+      _mm256_store_ps(oy + x, _mm256_add_ps(y_raw, v_001));
+      _mm256_store_ps(ob + x, _mm256_add_ps(_mm256_sub_ps(sg, y_raw), v_055));
     }
     for (; x < w; ++x) {
       const float lm = std::max(0.0f, 0.30f * r[x] + 0.622f * g[x] + 0.078f * b[x] + kBias);
