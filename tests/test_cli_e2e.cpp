@@ -95,6 +95,11 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
     avs << "Crop(0, 24, -0, -24)\n";
   }
 
+  // 0. Verify --help output is pure 7-bit ASCII (no CP437 mojibake on Windows consoles)
+  auto [rc_help, out_help] = run_cmd_capture("\"" + cli.string() + "\" --help");
+  REQUIRE(rc_help == 0);
+  for (char ch : out_help) REQUIRE(static_cast<unsigned char>(ch) < 128);
+
   // 1. Test `fidelis info source.avs`
   auto [rc_info, out_info] = run_cmd_capture("\"" + cli.string() + "\" info \"" + src_avs.string() + "\"");
   REQUIRE(rc_info == 0);
@@ -108,6 +113,7 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
   auto [rc_chk, out_chk] = run_cmd_capture(check_cmd);
   REQUIRE(rc_chk == 0);
   REQUIRE(fs::exists(rep_json));
+  for (char ch : out_chk) REQUIRE(static_cast<unsigned char>(ch) < 128);
   std::cout << out_chk << "\n";
 
   std::string js;

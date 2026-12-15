@@ -8,13 +8,17 @@
 #include <format>
 #include <iostream>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 using namespace fidelis;
 
 namespace {
 
 void print_help() {
   std::cout <<
-      "Fidelis v0.1.0 — State-of-the-Art Native C++23 Video Transparency Grader\n\n"
+      "Fidelis v0.1.0 - State-of-the-Art Native C++23 Video Transparency Grader\n\n"
       "Usage:\n"
       "  fidelis check <source> <enc1> [enc2 ...] [options]\n"
       "  fidelis info  <input>  [--decoder auto|avs|ffmpeg|y4m]\n\n"
@@ -125,7 +129,7 @@ int run_check(cli::ParsedArgs& args) {
     int shown = 0;
     for (const auto& ww : r.worst_windows) {
       if (shown++ >= 3) break;
-      std::cout << std::format("    [{} | frames {:>5}-{:<5}] score {:>6.2f} — {}\n",
+      std::cout << std::format("    [{} | frames {:>5}-{:<5}] score {:>6.2f} - {}\n",
                                cli::format_timestamp(ww.start_sec), ww.start_frame, ww.end_frame,
                                ww.window_score, ww.diagnosis);
     }
@@ -144,6 +148,10 @@ int run_check(cli::ParsedArgs& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  SetConsoleOutputCP(CP_UTF8);
+  SetConsoleCP(CP_UTF8);
+#endif
   auto parsed = cli::parse_cli_args(argc, argv);
   if (!parsed.has_value()) {
     std::cerr << "[ERROR] " << parsed.error() << "\n";
