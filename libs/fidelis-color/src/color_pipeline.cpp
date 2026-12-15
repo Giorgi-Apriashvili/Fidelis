@@ -305,9 +305,9 @@ void linear_rgb_to_dklnits(const Image3F& linear_rgb, float sdr_white_nits, floa
   const float scale = is_hdr ? 100.0f : (sdr_white_nits - black_nits);
   const __m256 v_scale = _mm256_set1_ps(scale);
   const __m256 v_black = _mm256_set1_ps(black_nits);
-  const __m256 v_half = _mm256_set1_ps(0.5f);
+  const __m256 v_rg_m = _mm256_set1_ps(2.2531f);  // D65 white-balanced L - (L_w/M_w)*M = 0 on gray
 
-  // Rec.709 linear -> CIE 2006 LMS (D65 white normalized to L+M = Y nits)
+  // Rec.709 linear -> CIE 2006 LMS (D65 white normalized to L+M = Y nits, S = Y nits)
   const __m256 lr = _mm256_set1_ps(0.2072f), lg = _mm256_set1_ps(0.4596f), lb = _mm256_set1_ps(0.0258f);
   const __m256 mr = _mm256_set1_ps(0.0566f), mg = _mm256_set1_ps(0.2279f), mb = _mm256_set1_ps(0.0229f);
   const __m256 sr = _mm256_set1_ps(0.0088f), sg = _mm256_set1_ps(0.0684f), sb = _mm256_set1_ps(0.9228f);
@@ -330,8 +330,8 @@ void linear_rgb_to_dklnits(const Image3F& linear_rgb, float sdr_white_nits, floa
       const __m256 S = _mm256_fmadd_ps(sr, rn, _mm256_fmadd_ps(sg, gn, _mm256_mul_ps(sb, bn)));
       const __m256 ach = _mm256_add_ps(L, M);
       _mm256_store_ps(oa + x, ach);
-      _mm256_store_ps(org + x, _mm256_sub_ps(L, M));
-      _mm256_store_ps(oyb + x, _mm256_fnmadd_ps(v_half, ach, S));
+      _mm256_store_ps(org + x, _mm256_fnmadd_ps(v_rg_m, M, L));
+      _mm256_store_ps(oyb + x, _mm256_sub_ps(S, ach));
     }
     for (; x < w; ++x) {
       const float rn = r[x] * scale + black_nits;
@@ -341,8 +341,8 @@ void linear_rgb_to_dklnits(const Image3F& linear_rgb, float sdr_white_nits, floa
       const float M = 0.0566f * rn + 0.2279f * gn + 0.0229f * bn;
       const float S = 0.0088f * rn + 0.0684f * gn + 0.9228f * bn;
       oa[x] = L + M;
-      org[x] = L - M;
-      oyb[x] = S - 0.5f * (L + M);
+      org[x] = L - 2.2531f * M;
+      oyb[x] = S - (L + M);
     }
   }
 }

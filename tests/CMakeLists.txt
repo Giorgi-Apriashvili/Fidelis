@@ -21,3 +21,7 @@ add_test(NAME test_ssimulacra2 COMMAND test_ssimulacra2)
 add_executable(test_grain_texture test_grain_texture.cpp)
 target_link_libraries(test_grain_texture PRIVATE fidelis-metrics)
 add_test(NAME test_grain_texture COMMAND test_grain_texture)
+
+add_executable(test_cvvdp_butteraugli test_cvvdp_and_butteraugli.cpp)
+target_link_libraries(test_cvvdp_butteraugli PRIVATE fidelis-metrics)
+add_test(NAME test_cvvdp_butteraugli COMMAND test_cvvdp_butteraugli)
