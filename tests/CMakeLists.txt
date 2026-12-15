@@ -13,3 +13,7 @@ add_test(NAME test_io_avs COMMAND test_io_avs)
 add_executable(test_preflight test_preflight_and_containers.cpp)
 target_link_libraries(test_preflight PRIVATE fidelis-io)
 add_test(NAME test_preflight COMMAND test_preflight)
+
+add_executable(test_ssimulacra2 test_ssimulacra2.cpp)
+target_link_libraries(test_ssimulacra2 PRIVATE fidelis-metrics)
+add_test(NAME test_ssimulacra2 COMMAND test_ssimulacra2)

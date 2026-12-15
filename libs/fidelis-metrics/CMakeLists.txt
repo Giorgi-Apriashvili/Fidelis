@@ -1,0 +1,5 @@
+add_library(fidelis-metrics STATIC
+  src/gaussian_pyramid.cpp
+  src/ssimulacra2.cpp)
+target_include_directories(fidelis-metrics PUBLIC include)
+target_link_libraries(fidelis-metrics PUBLIC fidelis-color)
