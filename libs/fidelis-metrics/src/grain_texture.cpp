@@ -63,16 +63,42 @@ void compute_dog_bands(const PlaneF& perc, GrainScratch& sc) {
   }
 }
 
+inline double hsum256_ps(__m256 v) noexcept {
+  const __m128 lo = _mm256_castps256_ps128(v);
+  const __m128 hi = _mm256_extractf128_ps(v, 1);
+  const __m128 s = _mm_add_ps(lo, hi);
+  const __m128 s2 = _mm_add_ps(s, _mm_movehdup_ps(s));
+  return static_cast<double>(_mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(s2, s2))));
+}
+
 void fill_non_edge_mask(const PlaneF& g2, std::vector<uint8_t>& mask) {
   const int w = g2.width(), h = g2.height();
   mask.assign(static_cast<size_t>(w) * h, 1);
+  const __m256 vtwo = _mm256_set1_ps(2.0f);
+  const __m256 vthr = _mm256_set1_ps(0.0196f);  // 0.14^2 = 0.0196 (avoids sqrt)
   for (int y = 1; y < h - 1; ++y) {
     const float *rm = g2.row(y - 1), *rc = g2.row(y), *rp = g2.row(y + 1);
     uint8_t* mrow = mask.data() + static_cast<size_t>(y) * w;
-    for (int x = 1; x < w - 1; ++x) {
+    int x = 1;
+    for (; x + 8 <= w - 1; x += 8) {
+      const __m256 rm_l = _mm256_loadu_ps(rm + x - 1), rm_c = _mm256_loadu_ps(rm + x), rm_r = _mm256_loadu_ps(rm + x + 1);
+      const __m256 rc_l = _mm256_loadu_ps(rc + x - 1), rc_r = _mm256_loadu_ps(rc + x + 1);
+      const __m256 rp_l = _mm256_loadu_ps(rp + x - 1), rp_c = _mm256_loadu_ps(rp + x), rp_r = _mm256_loadu_ps(rp + x + 1);
+      const __m256 gx = _mm256_add_ps(_mm256_sub_ps(rm_r, rm_l),
+          _mm256_fmadd_ps(vtwo, _mm256_sub_ps(rc_r, rc_l), _mm256_sub_ps(rp_r, rp_l)));
+      const __m256 gy = _mm256_add_ps(_mm256_sub_ps(rp_l, rm_l),
+          _mm256_fmadd_ps(vtwo, _mm256_sub_ps(rp_c, rm_c), _mm256_sub_ps(rp_r, rm_r)));
+      const __m256 mag2 = _mm256_fmadd_ps(gx, gx, _mm256_mul_ps(gy, gy));
+      const __m256 cmp = _mm256_cmp_ps(mag2, vthr, _CMP_NGT_UQ);
+      const __m256i m32 = _mm256_srli_epi32(_mm256_castps_si256(cmp), 31);
+      const __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(m32), _mm256_extracti128_si256(m32, 1));
+      const __m128i p8 = _mm_packus_epi16(p16, p16);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(mrow + x), p8);
+    }
+    for (; x < w - 1; ++x) {
       const float gx = -rm[x - 1] + rm[x + 1] - 2.0f * rc[x - 1] + 2.0f * rc[x + 1] - rp[x - 1] + rp[x + 1];
       const float gy = -rm[x - 1] - 2.0f * rm[x] - rm[x + 1] + rp[x - 1] + 2.0f * rp[x] + rp[x + 1];
-      if (gx * gx + gy * gy > 0.0196f) mrow[x] = 0;  // 0.14^2 = 0.0196 (avoids sqrt)
+      if (gx * gx + gy * gy > 0.0196f) mrow[x] = 0;
     }
   }
 }
@@ -122,12 +148,25 @@ void precompute_grain_source(const color::Image3F& src_linear_rgb,
     const int y0 = ty * kTileSize, y1 = std::min(y0 + kTileSize, pre.height);
     for (int tx = 0; tx < pre.tiles_x; ++tx) {
       const int x0 = tx * kTileSize, x1 = std::min(x0 + kTileSize, pre.width);
+      __m256 vf = _mm256_setzero_ps(), vm_s = _mm256_setzero_ps(), vc = _mm256_setzero_ps();
+      __m256 vl = _mm256_setzero_ps(), vcnt = _mm256_setzero_ps();
       double sf = 0.0, sm = 0.0, sc_v = 0.0, sl = 0.0;
       int cnt = 0;
       for (int y = y0; y < y1; ++y) {
         const float *bf = sc.fine.row(y), *bm = sc.med.row(y), *bc = sc.coarse.row(y), *ll = sc.lin.row(y);
         const uint8_t* mrow = pre.non_edge_mask.data() + static_cast<size_t>(y) * pre.width;
-        for (int x = x0; x < x1; ++x) {
+        int x = x0;
+        for (; x + 8 <= x1; x += 8) {
+          const __m256 mask = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+              _mm_loadl_epi64(reinterpret_cast<const __m128i*>(mrow + x))));
+          const __m256 bfv = _mm256_load_ps(bf + x), bmv = _mm256_load_ps(bm + x), bcv = _mm256_load_ps(bc + x);
+          vf = _mm256_fmadd_ps(_mm256_mul_ps(bfv, bfv), mask, vf);
+          vm_s = _mm256_fmadd_ps(_mm256_mul_ps(bmv, bmv), mask, vm_s);
+          vc = _mm256_fmadd_ps(_mm256_mul_ps(bcv, bcv), mask, vc);
+          vl = _mm256_fmadd_ps(_mm256_load_ps(ll + x), mask, vl);
+          vcnt = _mm256_add_ps(vcnt, mask);
+        }
+        for (; x < x1; ++x) {
           if (!mrow[x]) continue;
           sf += static_cast<double>(bf[x]) * bf[x];
           sm += static_cast<double>(bm[x]) * bm[x];
@@ -136,6 +175,11 @@ void precompute_grain_source(const color::Image3F& src_linear_rgb,
           ++cnt;
         }
       }
+      sf += hsum256_ps(vf);
+      sm += hsum256_ps(vm_s);
+      sc_v += hsum256_ps(vc);
+      sl += hsum256_ps(vl);
+      cnt += static_cast<int>(std::lround(hsum256_ps(vcnt)));
       auto& ts = pre.tiles[static_cast<size_t>(ty) * pre.tiles_x + tx];
       ts.valid_pixels = cnt;
       if (cnt > 0) {
@@ -171,12 +215,25 @@ double compute_temporal_grain_refresh(
     return 1.0;
   }
   const int w = cur_src_hf.width(), h = cur_src_hf.height();
+  const __m256 vsign = _mm256_set1_ps(-0.0f);
   double s_td = 0.0, e_td = 0.0;
   for (int y = 0; y < h; ++y) {
     const float *sc = cur_src_hf.row(y), *sp = prev_src_hf.row(y);
     const float *ec = cur_enc_hf.row(y), *ep = prev_enc_hf.row(y);
     const uint8_t* mrow = non_edge_mask.data() + static_cast<size_t>(y) * w;
-    for (int x = 0; x < w; ++x) {
+    __m256 vs = _mm256_setzero_ps(), ve = _mm256_setzero_ps();
+    int x = 0;
+    for (; x + 8 <= w; x += 8) {
+      const __m256 mask = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+          _mm_loadl_epi64(reinterpret_cast<const __m128i*>(mrow + x))));
+      const __m256 ds = _mm256_andnot_ps(vsign, _mm256_sub_ps(_mm256_load_ps(sc + x), _mm256_load_ps(sp + x)));
+      const __m256 de = _mm256_andnot_ps(vsign, _mm256_sub_ps(_mm256_load_ps(ec + x), _mm256_load_ps(ep + x)));
+      vs = _mm256_fmadd_ps(ds, mask, vs);
+      ve = _mm256_fmadd_ps(de, mask, ve);
+    }
+    s_td += hsum256_ps(vs);
+    e_td += hsum256_ps(ve);
+    for (; x < w; ++x) {
       if (!mrow[x]) continue;
       s_td += std::fabs(static_cast<double>(sc[x] - sp[x]));
       e_td += std::fabs(static_cast<double>(ec[x] - ep[x]));
@@ -238,17 +295,30 @@ GrainFrameResult evaluate_grain_texture(const SourceGrainPrecompute& src_pre,
       const auto& st = src_pre.tiles[static_cast<size_t>(ty) * src_pre.tiles_x + tx];
       if (st.valid_pixels < 32) continue;
       const int x0 = tx * kTileSize, x1 = std::min(x0 + kTileSize, src_pre.width);
+      __m256 vf = _mm256_setzero_ps(), vm_s = _mm256_setzero_ps(), vc = _mm256_setzero_ps();
       double ef = 0.0, em = 0.0, ec = 0.0;
       for (int y = y0; y < y1; ++y) {
         const float *bf = sc.fine.row(y), *bm = sc.med.row(y), *bc = sc.coarse.row(y);
         const uint8_t* mrow = src_pre.non_edge_mask.data() + static_cast<size_t>(y) * src_pre.width;
-        for (int x = x0; x < x1; ++x) {
+        int x = x0;
+        for (; x + 8 <= x1; x += 8) {
+          const __m256 mask = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(
+              _mm_loadl_epi64(reinterpret_cast<const __m128i*>(mrow + x))));
+          const __m256 bfv = _mm256_load_ps(bf + x), bmv = _mm256_load_ps(bm + x), bcv = _mm256_load_ps(bc + x);
+          vf = _mm256_fmadd_ps(_mm256_mul_ps(bfv, bfv), mask, vf);
+          vm_s = _mm256_fmadd_ps(_mm256_mul_ps(bmv, bmv), mask, vm_s);
+          vc = _mm256_fmadd_ps(_mm256_mul_ps(bcv, bcv), mask, vc);
+        }
+        for (; x < x1; ++x) {
           if (!mrow[x]) continue;
           ef += static_cast<double>(bf[x]) * bf[x];
           em += static_cast<double>(bm[x]) * bm[x];
           ec += static_cast<double>(bc[x]) * bc[x];
         }
       }
+      ef += hsum256_ps(vf);
+      em += hsum256_ps(vm_s);
+      ec += hsum256_ps(vc);
       const double inv = 1.0 / st.valid_pixels;
       const double e_f = std::sqrt(ef * inv), e_m = std::sqrt(em * inv), e_c = std::sqrt(ec * inv);
       src_f_sum += st.fine_rms; enc_f_sum += e_f;

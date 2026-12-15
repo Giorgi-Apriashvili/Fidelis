@@ -10,10 +10,11 @@ namespace fidelis::color {
 Image3F::~Image3F() { reset(); }
 
 Image3F::Image3F(Image3F&& o) noexcept
-    : width_(o.width_), height_(o.height_), stride_(o.stride_), ch_(o.ch_) {
+    : width_(o.width_), height_(o.height_), stride_(o.stride_), cap_bytes_(o.cap_bytes_), ch_(o.ch_) {
   o.ch_ = {nullptr, nullptr, nullptr};
   o.width_ = o.height_ = 0;
   o.stride_ = 0;
+  o.cap_bytes_ = 0;
 }
 
 Image3F& Image3F::operator=(Image3F&& o) noexcept {
@@ -22,10 +23,12 @@ Image3F& Image3F::operator=(Image3F&& o) noexcept {
     width_ = o.width_;
     height_ = o.height_;
     stride_ = o.stride_;
+    cap_bytes_ = o.cap_bytes_;
     ch_ = o.ch_;
     o.ch_ = {nullptr, nullptr, nullptr};
     o.width_ = o.height_ = 0;
     o.stride_ = 0;
+    o.cap_bytes_ = 0;
   }
   return *this;
 }
@@ -35,16 +38,32 @@ void Image3F::reset() noexcept {
   ch_ = {nullptr, nullptr, nullptr};
   width_ = height_ = 0;
   stride_ = 0;
+  cap_bytes_ = 0;
 }
 
 void Image3F::allocate(int width, int height) {
-  if (width_ == width && height_ == height && ch_[0] != nullptr) return;
+  const size_t new_stride = (static_cast<size_t>(width) + 15u) & ~size_t{15u};
+  const size_t bytes = new_stride * static_cast<size_t>(height) * sizeof(float);
+  const size_t tail_bytes = (new_stride - static_cast<size_t>(width)) * sizeof(float);
+  if (ch_[0] != nullptr && bytes <= cap_bytes_) {
+    if (width_ == width && height_ == height) return;
+    width_ = width;
+    height_ = height;
+    stride_ = new_stride;
+    if (tail_bytes > 0) {
+      for (int c = 0; c < 3; ++c) {
+        for (int y = 0; y < height; ++y) {
+          std::memset(ch_[c] + static_cast<size_t>(y) * stride_ + width, 0, tail_bytes);
+        }
+      }
+    }
+    return;
+  }
   reset();
   width_ = width;
   height_ = height;
-  stride_ = (static_cast<size_t>(width) + 15u) & ~size_t{15u};
-  const size_t bytes = stride_ * static_cast<size_t>(height) * sizeof(float);
-  const size_t tail_bytes = (stride_ - static_cast<size_t>(width)) * sizeof(float);
+  stride_ = new_stride;
+  cap_bytes_ = bytes;
   for (int c = 0; c < 3; ++c) {
     ch_[c] = static_cast<float*>(core::aligned_alloc_bytes(bytes));
     if (tail_bytes > 0) {

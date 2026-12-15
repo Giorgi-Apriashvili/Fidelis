@@ -32,6 +32,7 @@ class PlaneF {
   int width_ = 0;
   int height_ = 0;
   size_t stride_ = 0;
+  size_t cap_bytes_ = 0;
   float* ptr_ = nullptr;
 };
 

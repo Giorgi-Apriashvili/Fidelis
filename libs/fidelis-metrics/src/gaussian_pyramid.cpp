@@ -11,10 +11,11 @@ namespace fidelis::metrics {
 PlaneF::~PlaneF() { reset(); }
 
 PlaneF::PlaneF(PlaneF&& o) noexcept
-    : width_(o.width_), height_(o.height_), stride_(o.stride_), ptr_(o.ptr_) {
+    : width_(o.width_), height_(o.height_), stride_(o.stride_), cap_bytes_(o.cap_bytes_), ptr_(o.ptr_) {
   o.ptr_ = nullptr;
   o.width_ = o.height_ = 0;
   o.stride_ = 0;
+  o.cap_bytes_ = 0;
 }
 
 PlaneF& PlaneF::operator=(PlaneF&& o) noexcept {
@@ -23,10 +24,12 @@ PlaneF& PlaneF::operator=(PlaneF&& o) noexcept {
     width_ = o.width_;
     height_ = o.height_;
     stride_ = o.stride_;
+    cap_bytes_ = o.cap_bytes_;
     ptr_ = o.ptr_;
     o.ptr_ = nullptr;
     o.width_ = o.height_ = 0;
     o.stride_ = 0;
+    o.cap_bytes_ = 0;
   }
   return *this;
 }
@@ -36,16 +39,30 @@ void PlaneF::reset() noexcept {
   ptr_ = nullptr;
   width_ = height_ = 0;
   stride_ = 0;
+  cap_bytes_ = 0;
 }
 
 void PlaneF::allocate(int width, int height) {
-  if (width_ == width && height_ == height && ptr_ != nullptr) return;
+  const size_t new_stride = (static_cast<size_t>(width) + 15u) & ~size_t{15u};
+  const size_t bytes = new_stride * static_cast<size_t>(height) * sizeof(float);
+  const size_t tail_bytes = (new_stride - static_cast<size_t>(width)) * sizeof(float);
+  if (ptr_ != nullptr && bytes <= cap_bytes_) {
+    if (width_ == width && height_ == height) return;
+    width_ = width;
+    height_ = height;
+    stride_ = new_stride;
+    if (tail_bytes > 0) {
+      for (int y = 0; y < height; ++y) {
+        std::memset(ptr_ + static_cast<size_t>(y) * stride_ + width, 0, tail_bytes);
+      }
+    }
+    return;
+  }
   reset();
   width_ = width;
   height_ = height;
-  stride_ = (static_cast<size_t>(width) + 15u) & ~size_t{15u};
-  const size_t bytes = stride_ * static_cast<size_t>(height) * sizeof(float);
-  const size_t tail_bytes = (stride_ - static_cast<size_t>(width)) * sizeof(float);
+  stride_ = new_stride;
+  cap_bytes_ = bytes;
   ptr_ = static_cast<float*>(core::aligned_alloc_bytes(bytes));
   if (tail_bytes > 0) {
     for (int y = 0; y < height; ++y) {
@@ -217,22 +234,42 @@ void downsample_2x_plane(const PlaneF& src, PlaneF& dst) {
 void upsample_2x_plane(const PlaneF& src, int dst_w, int dst_h, PlaneF& dst) {
   dst.allocate(dst_w, dst_h);
   const int sw = src.width(), sh = src.height();
+  const __m256 v075 = _mm256_set1_ps(0.75f);
+  const __m256 v025 = _mm256_set1_ps(0.25f);
   for (int y = 0; y < dst_h; ++y) {
     const float fy = (static_cast<float>(y) + 0.5f) * 0.5f - 0.5f;
     const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
     const int y1 = std::clamp(y0 + 1, 0, sh - 1);
     const float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+    const float omwy = 1.0f - wy;
     const float* r0 = src.row(y0);
     const float* r1 = src.row(y1);
     float* d = dst.row(y);
-    for (int x = 0; x < dst_w; ++x) {
+
+    if (dst_w > 0) d[0] = r0[0] * omwy + r1[0] * wy;
+    const __m256 vwy = _mm256_set1_ps(wy);
+    const __m256 v1mwy = _mm256_set1_ps(omwy);
+    int i = 0;
+    for (; i + 8 < sw && 2 * i + 16 < dst_w; i += 8) {
+      const __m256 v0 = _mm256_fmadd_ps(vwy, _mm256_loadu_ps(r1 + i),
+                                        _mm256_mul_ps(v1mwy, _mm256_loadu_ps(r0 + i)));
+      const __m256 v1 = _mm256_fmadd_ps(vwy, _mm256_loadu_ps(r1 + i + 1),
+                                        _mm256_mul_ps(v1mwy, _mm256_loadu_ps(r0 + i + 1)));
+      const __m256 odd = _mm256_fmadd_ps(v075, v0, _mm256_mul_ps(v025, v1));
+      const __m256 even = _mm256_fmadd_ps(v025, v0, _mm256_mul_ps(v075, v1));
+      const __m256 ulo = _mm256_unpacklo_ps(odd, even);
+      const __m256 uhi = _mm256_unpackhi_ps(odd, even);
+      _mm256_storeu_ps(d + 2 * i + 1, _mm256_permute2f128_ps(ulo, uhi, 0x20));
+      _mm256_storeu_ps(d + 2 * i + 9, _mm256_permute2f128_ps(ulo, uhi, 0x31));
+    }
+    for (int x = 1 + 2 * i; x < dst_w; ++x) {
       const float fx = (static_cast<float>(x) + 0.5f) * 0.5f - 0.5f;
       const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
       const int x1 = std::clamp(x0 + 1, 0, sw - 1);
       const float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
       const float a = r0[x0] * (1.0f - wx) + r0[x1] * wx;
       const float b = r1[x0] * (1.0f - wx) + r1[x1] * wx;
-      d[x] = a * (1.0f - wy) + b * wy;
+      d[x] = a * omwy + b * wy;
     }
   }
 }

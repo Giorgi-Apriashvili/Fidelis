@@ -107,12 +107,8 @@ void copy_plane_fast(const PlaneF& src, PlaneF& dst) {
   for (int y = 0; y < src.height(); ++y) std::memcpy(dst.row(y), src.row(y), row_bytes);
 }
 
-double eval_channel_pyramid(const PlaneF& src_p, const PlaneF& enc_p, const PlaneF& lum_adapt_p,
-                            int ch_kind, float ppd, float fps_scale, CvvdpChannelScratch& sc) {
+double eval_channel_pyramid(int ch_kind, float ppd, float fps_scale, CvvdpChannelScratch& sc) {
   constexpr int kBands = 5;
-  copy_plane_fast(src_p, sc.s_cur);
-  copy_plane_fast(enc_p, sc.e_cur);
-  copy_plane_fast(lum_adapt_p, sc.l_cur);
 
   const float* mask_lut = get_mask_denom_lut();
   const __m256 vsign = _mm256_set1_ps(-0.0f);
@@ -268,20 +264,22 @@ double evaluate_cvvdp_channel(const std::array<const color::Image3F*, 4>& src_dk
   constexpr float kChrTaps[4] = {0.40f, 0.30f, 0.20f, 0.10f};
   const float fps_scale = static_cast<float>(std::clamp(cfg.fps / 24.0, 0.7, 1.6));
 
-  build_temporal_plane_avx2(src_dkl_lags, 0, kSustTaps, sc.lum_p);
   if (channel_kind == 0) {
-    build_temporal_plane_avx2(enc_dkl_lags, 0, kSustTaps, sc.enc_p);
-    return eval_channel_pyramid(sc.lum_p, sc.enc_p, sc.lum_p, 0, cfg.ppd, fps_scale, sc);
+    build_temporal_plane_avx2(src_dkl_lags, 0, kSustTaps, sc.s_cur);
+    copy_plane_fast(sc.s_cur, sc.l_cur);
+    build_temporal_plane_avx2(enc_dkl_lags, 0, kSustTaps, sc.e_cur);
+    return eval_channel_pyramid(0, cfg.ppd, fps_scale, sc);
   }
+  build_temporal_plane_avx2(src_dkl_lags, 0, kSustTaps, sc.l_cur);
   if (channel_kind == 1) {
-    build_temporal_plane_avx2(src_dkl_lags, 0, kTransTaps, sc.src_p);
-    build_temporal_plane_avx2(enc_dkl_lags, 0, kTransTaps, sc.enc_p);
-    return eval_channel_pyramid(sc.src_p, sc.enc_p, sc.lum_p, 1, cfg.ppd, fps_scale, sc);
+    build_temporal_plane_avx2(src_dkl_lags, 0, kTransTaps, sc.s_cur);
+    build_temporal_plane_avx2(enc_dkl_lags, 0, kTransTaps, sc.e_cur);
+    return eval_channel_pyramid(1, cfg.ppd, fps_scale, sc);
   }
   const int dkl_ch = (channel_kind == 2) ? 1 : 2;
-  build_temporal_plane_avx2(src_dkl_lags, dkl_ch, kChrTaps, sc.src_p);
-  build_temporal_plane_avx2(enc_dkl_lags, dkl_ch, kChrTaps, sc.enc_p);
-  return eval_channel_pyramid(sc.src_p, sc.enc_p, sc.lum_p, channel_kind, cfg.ppd, fps_scale, sc);
+  build_temporal_plane_avx2(src_dkl_lags, dkl_ch, kChrTaps, sc.s_cur);
+  build_temporal_plane_avx2(enc_dkl_lags, dkl_ch, kChrTaps, sc.e_cur);
+  return eval_channel_pyramid(channel_kind, cfg.ppd, fps_scale, sc);
 }
 
 CvvdpFrameResult combine_cvvdp_channels(double sust, double trans, double rg, double yb) noexcept {
