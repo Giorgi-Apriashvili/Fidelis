@@ -22,4 +22,5 @@ endif()
 
 enable_testing()
 add_subdirectory(libs/fidelis-core)
+add_subdirectory(libs/fidelis-color)
 add_subdirectory(tests)
