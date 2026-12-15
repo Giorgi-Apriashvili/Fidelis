@@ -84,6 +84,9 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
     } else if (a == "--every") {
       auto v = need_val(a); if (!v) return std::unexpected(v.error());
       out.opts.frame_stride = std::max(1, std::stoi(std::string(*v)));
+    } else if (a == "--threads") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      out.opts.num_threads = std::max(0, std::stoi(std::string(*v)));
     } else if (a == "--crop") {
       auto v = need_val(a); if (!v) return std::unexpected(v.error());
       auto cr = parse_crop_rect(*v); if (!cr) return std::unexpected(cr.error());

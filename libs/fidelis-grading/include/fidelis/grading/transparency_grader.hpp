@@ -75,6 +75,7 @@ struct GradeOptions {
   int start_frame = 0;
   int max_frames = 0;
   int frame_stride = 1;
+  int num_threads = 0;  // 0 = auto (all hardware threads)
   float sdr_white_nits = 100.0f;
   std::function<void(int done, int total, double fps)> on_progress;
 };
@@ -83,6 +84,7 @@ struct GradeSessionResult {
   core::VideoMetadata source_meta;
   std::string source_backend;
   std::string compute_backend;
+  int threads_used = 1;
   metrics::GrainRegime dominant_regime = metrics::GrainRegime::CleanDigital;
   int frames_evaluated = 0;
   std::vector<EncodeReport> reports;

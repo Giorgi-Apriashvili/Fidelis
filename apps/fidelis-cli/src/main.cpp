@@ -25,6 +25,7 @@ void print_help() {
       "  --start <frame>             Start frame index (default: 0)\n"
       "  --frames <count>            Maximum frames to evaluate (default: all)\n"
       "  --every <stride>            Evaluate every Nth frame (default: 1)\n"
+      "  --threads <N>               Worker thread count (default: 0 = all CPU threads)\n"
       "  --crop <x:y:w:h>            Manual source crop override (default: auto-detect)\n"
       "  --nits <float>              SDR reference white luminance (default: 100.0)\n"
       "  --no-progress               Disable interactive progress line\n";
