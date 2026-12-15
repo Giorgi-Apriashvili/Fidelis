@@ -1,0 +1,98 @@
+# Fidelis — Native C++23 Video Transparency Verification Suite
+
+**Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film & Blu-ray video encoding workflows. Its flagship v0.1 component grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a scientifically calibrated **`0.00 – 100.00` Transparency Scale**.
+
+---
+
+## Key Capabilities
+
+- **100% Native In-Tree Psychovisual Engine** (zero external metric libraries):
+  1. **Spatio-Temporal `CvvdpAnalyzer` (`castleCSF` JOD)**: Physical luminance (`cd/m²`) + D65 white-balanced opponent color (`Ach`, `RG`, `YB`) + 4-frame sustained/transient temporal decomposition with phase-uncertain contrast masking. Catches keyframe/B-frame flicker pumping, chroma bleed, and dark-scene quantization.
+  2. **6-Scale XYB `Ssimulacra2Analyzer`**: Linear-RGB downsampled 6-scale opsin XYB structural similarity with asymmetric ringing/blockiness vs. smoothing/detail-loss error maps (`L1` + `L4` norms).
+  3. **Blu-ray 35mm `GrainTextureAnalyzer`**: Engineered specifically for **grainy old 35mm Blu-ray film transfers** and **clean modern digital movies**. Evaluates 3-band Difference-of-Gaussians granularity retention, dark-shadow (`< 8%` linear luma) grain retention, `P5` worst-tile **bald-patch / SAO smearing** detection, consecutive-frame **sticky/frozen wallpaper grain** detection, and **anti-oversharpening** cheat penalties.
+  4. **`ButteraugliAnalyzer` Localized Peak Guardrail**: Detects localized `16×16` worst-case defects (ruined credits/subtitles, localized macroblocking) hidden by full-frame averages.
+- **Native AviSynth+ 3.7 (`.avs`) & Frame-Exact Container Support**:
+  - Dynamically loads `avisynth.dll` (`C` ABI) directly, reading 8/10/12/14/16-bit planar YUV/RGB and AviSynth+ v8+ ITU-T H.273 frame properties (`_Matrix`, `_Transfer`, `_Primaries`, `_ColorRange`).
+  - Opens `.mkv`/`.mp4` via in-memory `BestSource` (`cachemode=0`, zero disk index clutter) / `L-SMASH` / `FFMS2`, with automatic FFmpeg stream and native `.y4m` fallback.
+- **Pre-Flight Foolproof Guardrails**:
+  - **Auto-Crop with Warning**: Automatically detects letterbox/pillarbox borders when comparing an uncropped source against a cropped encode, verifies spatial alignment (rejecting downscaled mismatches), applies zero-copy cropping, and logs a `[WARN]` notice.
+  - **Frame-Sync Offset Detection**: Checks `±2` frame drift across random-access sources and warns/aligns automatically.
+- **1-to-N Single-Pass Pipeline & Vulkan Compute**:
+  - Decodes `source` once, caches source pyramids/features per unique crop, and dispatches embedded SPIR-V compute shaders on discrete Vulkan GPUs (e.g., NVIDIA RTX 4090) with AVX2 CPU fallback.
+- **SDR Production Ready + HDR Hooks Wired**:
+  - Full SDR BT.709/BT.601 BT.1886/sRGB support today, with `BT2020_NCL`, SMPTE ST.2084 `PQ_HDR10`, and ARIB STD-B67 `HLG` EOTF hooks already implemented and unit-tested.
+
+---
+
+## The `0.00 – 100.00` Fidelis Transparency Scale
+
+Per-frame regime-adaptive scores are pooled over ~1-second temporal windows using `0.65 × HarmonicMean + 0.25 × P5 + 0.10 × P1` so isolated bad scenes pull the grade down realistically:
+
+| Score | Verdict Tier | Meaning |
+| :--- | :--- | :--- |
+| **`95.00 – 100.00`** | **Archival / Flicker Transparent** | Indistinguishable even in 1:1 rapid toggle; film grain organic and intact. |
+| **`85.00 – 94.99`** | **Visually Transparent** | Indistinguishable in normal playback and standard 1:1 inspection. |
+| **`70.00 – 84.99`** | **Near-Transparent** | Minor grain softening, localized bald patches, or subtle pause-inspection differences. |
+| **`50.00 – 69.99`** | **Perceptible Loss** | Noticeable compression artifacts, shadow grain loss, or sticky grain during playback. |
+| **`0.00 – 49.99`** | **Degraded / Non-Transparent** | Obvious blocking, smearing, flicker, or structural damage. |
+
+---
+
+## Build & Test
+
+Requires CMake 3.25+, Ninja, Clang 22 (or MSVC with C++23), Windows SDK, and Vulkan SDK (`glslc`).
+
+```powershell
+cmake --preset release
+cmake --build --preset release
+ctest --preset release --output-on-failure
+```
+
+---
+
+## CLI Usage
+
+```powershell
+# Compare multiple MKV encodes against a pre-cropped AviSynth+ source script
+fidelis check source.avs enc1.mkv enc2.mkv enc3.mkv --json report.json
+
+# Compare AviSynth+ encode scripts directly
+fidelis check source.avs enc1.avs enc2.avs
+
+# Compare an uncropped source MKV against cropped encodes (auto-crops with [WARN])
+fidelis check source.mkv enc1.mkv enc2.mkv
+
+# Rapid sample check (every 10th frame, first 200 samples)
+fidelis check source.avs enc1.mkv enc2.mkv --every 10 --frames 200
+
+# Inspect metadata, color properties, and detected film grain regime
+fidelis info source.avs
+```
+
+### CLI Options
+- `--json <file>` — Export ranked scores, sub-metrics, warnings, and worst-scene timestamps (`HH:MM:SS.mmm`) to JSON.
+- `--backend <auto|vulkan|cpu>` — Select GPU Vulkan compute or pure CPU AVX2 (default: `auto`).
+- `--decoder <auto|avs|ffmpeg|y4m>` — Select container decoding backend (default: `auto`).
+- `--start <frame>` / `--frames <count>` / `--every <stride>` — Frame window and sampling stride.
+- `--crop <x:y:w:h>` — Manual source crop override (default: automatic border detection).
+- `--nits <float>` — SDR studio reference peak white luminance in `cd/m²` (default: `100.0`).
+- `--no-progress` — Disable interactive single-line progress bar.
+
+---
+
+## Modular Architecture (Ready for GUI & Future Analyzers)
+
+```text
+libs/
+├── fidelis-core/     # 64-byte SIMD PlanarFrame, zero-copy CropRect subviews, VideoMetadata
+├── fidelis-color/    # AVX2 YUV->Linear RGB (SDR + PQ/HLG hooks), XYB opsin, D65 DKL nits
+├── fidelis-io/       # Dynamic AviSynth+ C-API loader, Y4M/FFmpeg readers, preflight auto-crop/sync
+├── fidelis-metrics/  # GaussianPyramid, Ssimulacra2, GrainTexture, Cvvdp (JOD), Butteraugli
+├── fidelis-compute/  # Headless Vulkan 1.3 compute engine + embedded SPIR-V shaders
+└── fidelis-grading/  # 1-to-N single-pass pipeline, 0-100 calibration, worst-scene diagnosis
+apps/
+└── fidelis-cli/      # Terminal CLI (`fidelis check` / `fidelis info`) + JSON exporter
+tests/                # Parallel unit, Vulkan GPU parity, live AviSynth+, and CLI E2E suites
+```
+
+Future modules—such as **Banding Detection (CAMBI+ / multiscale gradient contouring)**, **Ringing/Haloing**, and a **Native Desktop GUI** (scrubbable A/B error heatmap inspector)—build directly on `libfidelis` (`fidelis-io` random-access frames + `fidelis-metrics` + `fidelis-grading`) without modifying core pipelines.
