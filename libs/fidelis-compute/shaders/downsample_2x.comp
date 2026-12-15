@@ -1,0 +1,36 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer SrcRgb { float src[]; };
+layout(std430, binding = 1) writeonly buffer DstRgb { float dst[]; };
+
+layout(push_constant) uniform Push {
+  uint sw;
+  uint sh;
+  uint dw;
+  uint dh;
+} pc;
+
+void main() {
+  uint x = gl_GlobalInvocationID.x;
+  uint y = gl_GlobalInvocationID.y;
+  if (x >= pc.dw || y >= pc.dh) return;
+
+  uint x0 = min(2u * x, pc.sw - 1u);
+  uint x1 = min(2u * x + 1u, pc.sw - 1u);
+  uint y0 = min(2u * y, pc.sh - 1u);
+  uint y1 = min(2u * y + 1u, pc.sh - 1u);
+
+  uint s_n = pc.sw * pc.sh;
+  uint d_n = pc.dw * pc.dh;
+  uint i00 = y0 * pc.sw + x0;
+  uint i01 = y0 * pc.sw + x1;
+  uint i10 = y1 * pc.sw + x0;
+  uint i11 = y1 * pc.sw + x1;
+  uint out_i = y * pc.dw + x;
+
+  for (uint c = 0u; c < 3u; ++c) {
+    uint sb = c * s_n;
+    dst[c * d_n + out_i] = 0.25 * (src[sb + i00] + src[sb + i01] + src[sb + i10] + src[sb + i11]);
+  }
+}

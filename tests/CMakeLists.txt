@@ -27,7 +27,7 @@ target_link_libraries(test_cvvdp_butteraugli PRIVATE fidelis-metrics)
 add_test(NAME test_cvvdp_butteraugli COMMAND test_cvvdp_butteraugli)
 
 add_executable(test_vulkan_compute test_vulkan_compute.cpp)
-target_link_libraries(test_vulkan_compute PRIVATE fidelis-compute)
+target_link_libraries(test_vulkan_compute PRIVATE fidelis-compute fidelis-metrics)
 add_test(NAME test_vulkan_compute COMMAND test_vulkan_compute)
 
 add_executable(test_grading test_grading.cpp)

@@ -1,0 +1,159 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+struct S2Tile {
+  float v[20];  // c*6 + {0:s1, 1:s4, 2:r1, 3:r4, 4:m1, 5:m4}, v[18..19]=pad
+};
+
+layout(std430, binding = 0) readonly buffer SrcXyb { float src[]; };
+layout(std430, binding = 1) readonly buffer EncXyb { float enc[]; };
+layout(std430, binding = 2) writeonly buffer Tiles { S2Tile tiles[]; };
+
+layout(push_constant) uniform Push {
+  uint width;
+  uint height;
+  uint tiles_x;
+  uint tile_offset;
+} pc;
+
+const float kW0 = 0.2660117292404175;
+const float kW1 = 0.21300552785396576;
+const float kW2 = 0.10936068743467331;
+const float kW3 = 0.036000773310661316;
+const float kW4 = 0.0075987582094967365;
+const float kW5 = 0.0010283786104992032;
+
+// 13,728 bytes total shared memory (< 16 KB Vulkan guaranteed minimum)
+shared float ap_s[676];
+shared float ap_e[676];
+shared float hm_s[416];
+shared float hq_s[416];
+shared float hm_e[416];
+shared float hq_e[416];
+shared float hp_se[416];
+
+void main() {
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint lid = ly * 16u + lx;
+  uint x = gl_WorkGroupID.x * 16u + lx;
+  uint y = gl_WorkGroupID.y * 16u + ly;
+  uint n = pc.width * pc.height;
+  uint tid = pc.tile_offset + gl_WorkGroupID.y * pc.tiles_x + gl_WorkGroupID.x;
+
+  int gx0 = int(gl_WorkGroupID.x * 16u) - 5;
+  int gy0 = int(gl_WorkGroupID.y * 16u) - 5;
+  int max_x = int(pc.width) - 1;
+  int max_y = int(pc.height) - 1;
+
+  for (uint c = 0u; c < 3u; ++c) {
+    uint base = c * n;
+    for (uint i = lid; i < 676u; i += 256u) {
+      uint ay = i / 26u;
+      uint ax = i - ay * 26u;
+      int ix = clamp(gx0 + int(ax), 0, max_x);
+      int iy = clamp(gy0 + int(ay), 0, max_y);
+      uint idx = base + uint(iy) * pc.width + uint(ix);
+      ap_s[i] = src[idx];
+      ap_e[i] = enc[idx];
+    }
+    barrier();
+
+    for (uint i = lid; i < 416u; i += 256u) {
+      uint hy = i >> 4u;
+      uint hx = i & 15u;
+      uint p = hy * 26u + hx + 5u;
+
+      float s0 = ap_s[p], e0 = ap_e[p];
+      float sm1 = ap_s[p - 1u], sp1 = ap_s[p + 1u], em1 = ap_e[p - 1u], ep1 = ap_e[p + 1u];
+      float sm2 = ap_s[p - 2u], sp2 = ap_s[p + 2u], em2 = ap_e[p - 2u], ep2 = ap_e[p + 2u];
+      float sm3 = ap_s[p - 3u], sp3 = ap_s[p + 3u], em3 = ap_e[p - 3u], ep3 = ap_e[p + 3u];
+      float sm4 = ap_s[p - 4u], sp4 = ap_s[p + 4u], em4 = ap_e[p - 4u], ep4 = ap_e[p + 4u];
+      float sm5 = ap_s[p - 5u], sp5 = ap_s[p + 5u], em5 = ap_e[p - 5u], ep5 = ap_e[p + 5u];
+
+      hm_s[i] = kW0 * s0 + kW1 * (sm1 + sp1) + kW2 * (sm2 + sp2) +
+                kW3 * (sm3 + sp3) + kW4 * (sm4 + sp4) + kW5 * (sm5 + sp5);
+      hq_s[i] = kW0 * (s0 * s0) + kW1 * (sm1 * sm1 + sp1 * sp1) + kW2 * (sm2 * sm2 + sp2 * sp2) +
+                kW3 * (sm3 * sm3 + sp3 * sp3) + kW4 * (sm4 * sm4 + sp4 * sp4) + kW5 * (sm5 * sm5 + sp5 * sp5);
+      hm_e[i] = kW0 * e0 + kW1 * (em1 + ep1) + kW2 * (em2 + ep2) +
+                kW3 * (em3 + ep3) + kW4 * (em4 + ep4) + kW5 * (em5 + ep5);
+      hq_e[i] = kW0 * (e0 * e0) + kW1 * (em1 * em1 + ep1 * ep1) + kW2 * (em2 * em2 + ep2 * ep2) +
+                kW3 * (em3 * em3 + ep3 * ep3) + kW4 * (em4 * em4 + ep4 * ep4) + kW5 * (em5 * em5 + ep5 * ep5);
+      hp_se[i] = kW0 * (s0 * e0) + kW1 * (sm1 * em1 + sp1 * ep1) + kW2 * (sm2 * em2 + sp2 * ep2) +
+                 kW3 * (sm3 * em3 + sp3 * ep3) + kW4 * (sm4 * em4 + sp4 * ep4) + kW5 * (sm5 * em5 + sp5 * ep5);
+    }
+    barrier();
+
+    float r_s1 = 0.0, r_s4 = 0.0, r_r1 = 0.0, r_r4 = 0.0, r_m1 = 0.0, r_m4 = 0.0;
+    if (x < pc.width && y < pc.height) {
+      uint vc = (ly + 5u) * 16u + lx;
+      float m1 = kW0 * hm_s[vc] + kW1 * (hm_s[vc - 16u] + hm_s[vc + 16u]) +
+                 kW2 * (hm_s[vc - 32u] + hm_s[vc + 32u]) + kW3 * (hm_s[vc - 48u] + hm_s[vc + 48u]) +
+                 kW4 * (hm_s[vc - 64u] + hm_s[vc + 64u]) + kW5 * (hm_s[vc - 80u] + hm_s[vc + 80u]);
+      float b11 = kW0 * hq_s[vc] + kW1 * (hq_s[vc - 16u] + hq_s[vc + 16u]) +
+                  kW2 * (hq_s[vc - 32u] + hq_s[vc + 32u]) + kW3 * (hq_s[vc - 48u] + hq_s[vc + 48u]) +
+                  kW4 * (hq_s[vc - 64u] + hq_s[vc + 64u]) + kW5 * (hq_s[vc - 80u] + hq_s[vc + 80u]);
+      float m2 = kW0 * hm_e[vc] + kW1 * (hm_e[vc - 16u] + hm_e[vc + 16u]) +
+                 kW2 * (hm_e[vc - 32u] + hm_e[vc + 32u]) + kW3 * (hm_e[vc - 48u] + hm_e[vc + 48u]) +
+                 kW4 * (hm_e[vc - 64u] + hm_e[vc + 64u]) + kW5 * (hm_e[vc - 80u] + hm_e[vc + 80u]);
+      float b22 = kW0 * hq_e[vc] + kW1 * (hq_e[vc - 16u] + hq_e[vc + 16u]) +
+                  kW2 * (hq_e[vc - 32u] + hq_e[vc + 32u]) + kW3 * (hq_e[vc - 48u] + hq_e[vc + 48u]) +
+                  kW4 * (hq_e[vc - 64u] + hq_e[vc + 64u]) + kW5 * (hq_e[vc - 80u] + hq_e[vc + 80u]);
+      float b12 = kW0 * hp_se[vc] + kW1 * (hp_se[vc - 16u] + hp_se[vc + 16u]) +
+                  kW2 * (hp_se[vc - 32u] + hp_se[vc + 32u]) + kW3 * (hp_se[vc - 48u] + hp_se[vc + 48u]) +
+                  kW4 * (hp_se[vc - 64u] + hp_se[vc + 64u]) + kW5 * (hp_se[vc - 80u] + hp_se[vc + 80u]);
+
+      float v1 = max(0.0, fma(-m1, m1, b11));
+      float sg1 = sqrt(v1);
+      float v2 = max(0.0, fma(-m2, m2, b22));
+      float sg2 = sqrt(v2);
+      float vsum = v1 + v2;
+      float s12 = clamp(fma(-m1, m2, b12), -sg1 * sg2, 0.5 * vsum);
+      float dm = m1 - m2;
+      float a = (dm * dm) / (m1 * m1 + m2 * m2 + 0.0009);
+      float b = (vsum - 2.0 * s12) / (vsum + 0.0009);
+      float ds = clamp(a + b - a * b, 0.0, 2.0);
+      float inv_den = 1.0 / (sg1 + 0.03);
+      float dr = max(0.0, sg2 - sg1) * inv_den;
+      float dsm = max(0.0, sg1 - sg2) * inv_den;
+
+      float ds2 = ds * ds, dr2 = dr * dr, dm2 = dsm * dsm;
+      r_s1 = ds; r_s4 = ds2 * ds2;
+      r_r1 = dr; r_r4 = dr2 * dr2;
+      r_m1 = dsm; r_m4 = dm2 * dm2;
+    }
+    barrier();
+
+    hm_s[lid] = r_s1;
+    hq_s[lid] = r_s4;
+    hm_e[lid] = r_r1;
+    hq_e[lid] = r_r4;
+    hp_se[lid] = r_m1;
+    ap_s[lid] = r_m4;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+      if (lid < s) {
+        hm_s[lid] += hm_s[lid + s];
+        hq_s[lid] += hq_s[lid + s];
+        hm_e[lid] += hm_e[lid + s];
+        hq_e[lid] += hq_e[lid + s];
+        hp_se[lid] += hp_se[lid + s];
+        ap_s[lid] += ap_s[lid + s];
+      }
+      barrier();
+    }
+
+    if (lid == 0u) {
+      uint vo = c * 6u;
+      tiles[tid].v[vo + 0u] = hm_s[0];
+      tiles[tid].v[vo + 1u] = hq_s[0];
+      tiles[tid].v[vo + 2u] = hm_e[0];
+      tiles[tid].v[vo + 3u] = hq_e[0];
+      tiles[tid].v[vo + 4u] = hp_se[0];
+      tiles[tid].v[vo + 5u] = ap_s[0];
+      if (c == 2u) { tiles[tid].v[18u] = 0.0; tiles[tid].v[19u] = 0.0; }
+    }
+    barrier();
+  }
+}

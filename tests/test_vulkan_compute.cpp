@@ -1,4 +1,5 @@
 #include "fidelis/compute/vulkan_engine.hpp"
+#include "fidelis/metrics/ssimulacra2.hpp"
 #include "fidelis_test.hpp"
 
 #include <algorithm>
@@ -91,15 +92,19 @@ FIDELIS_TEST(vulkan_batched_async_device_local_8_frames) {
   REQUIRE(ok);
   auto res = vk->collect_batch_results();
   REQUIRE(res.size() == 8);
+  auto cpu_pyr = fidelis::metrics::precompute_ssimulacra2_source(src);
   REQUIRE_NEAR(res[0].xyb_l1_mean, 0.0, 1e-5);
   REQUIRE_NEAR(res[0].peak_tile_rms, 0.0, 1e-5);
   REQUIRE_NEAR(res[0].butter_norm3, 0.0, 1e-5);
   REQUIRE_NEAR(res[0].butter_peak_local, 0.0, 1e-5);
+  REQUIRE_NEAR(res[0].ssimu2_score, 100.0, 1e-6);
   for (size_t i = 1; i < 8; ++i) {
     REQUIRE(res[i].xyb_l1_mean > res[i - 1].xyb_l1_mean);
     REQUIRE(res[i].peak_tile_rms > res[i - 1].peak_tile_rms);
     REQUIRE(res[i].butter_norm3 > res[i - 1].butter_norm3);
     REQUIRE(res[i].butter_peak_local > res[i - 1].butter_peak_local);
+    auto cpu_s2 = fidelis::metrics::evaluate_ssimulacra2(cpu_pyr, encs[i]);
+    REQUIRE_NEAR(res[i].ssimu2_score, cpu_s2.score, 0.25);
   }
 
   // Verify zero-copy parallel staging API produces identical metrics

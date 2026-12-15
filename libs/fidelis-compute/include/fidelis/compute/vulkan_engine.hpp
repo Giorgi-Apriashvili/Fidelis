@@ -17,6 +17,10 @@ struct GpuFrameMetrics {
   double y_var_retention = 1.0;
   double butter_norm3 = 0.0;
   double butter_peak_local = 0.0;
+  double ssimu2_score = 100.0;
+  double ssimu2_ssim_loss = 0.0;
+  double ssimu2_ringing = 0.0;
+  double ssimu2_smoothing = 0.0;
 };
 
 class VulkanComputeEngine {

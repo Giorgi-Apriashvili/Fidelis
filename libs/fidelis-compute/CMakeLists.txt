@@ -12,12 +12,18 @@ endfunction()
 
 set(XYB_SPV_INC "${SHADER_OUT_DIR}/xyb_transform_spv.inc")
 set(TILE_SPV_INC "${SHADER_OUT_DIR}/tile_metrics_spv.inc")
+set(DOWN2X_SPV_INC "${SHADER_OUT_DIR}/downsample_2x_spv.inc")
+set(SSIMU2_SPV_INC "${SHADER_OUT_DIR}/ssimu2_scale_spv.inc")
 fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/xyb_transform.comp" "${XYB_SPV_INC}")
 fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/tile_metrics.comp" "${TILE_SPV_INC}")
+fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/downsample_2x.comp" "${DOWN2X_SPV_INC}")
+fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/ssimu2_scale.comp" "${SSIMU2_SPV_INC}")
 
 add_library(fidelis-compute STATIC
   src/vulkan_engine.cpp
   "${XYB_SPV_INC}"
-  "${TILE_SPV_INC}")
+  "${TILE_SPV_INC}"
+  "${DOWN2X_SPV_INC}"
+  "${SSIMU2_SPV_INC}")
 target_include_directories(fidelis-compute PUBLIC include PRIVATE "${SHADER_OUT_DIR}")
 target_link_libraries(fidelis-compute PUBLIC fidelis-color Vulkan::Vulkan)

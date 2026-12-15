@@ -24,8 +24,20 @@ alignas(4) constexpr uint32_t kTileMetricsSpv[] = {
 #include "tile_metrics_spv.inc"
 };
 
+alignas(4) constexpr uint32_t kDownsample2xSpv[] = {
+#include "downsample_2x_spv.inc"
+};
+
+alignas(4) constexpr uint32_t kSsimu2ScaleSpv[] = {
+#include "ssimu2_scale_spv.inc"
+};
+
 struct TileOutHost {
   float l1_sum, l4_sum, src_var_y, enc_var_y, tile_rms, valid_px, pad0, pad1;
+};
+
+struct S2TileHost {
+  float v[20];
 };
 
 struct GpuBuffer {
@@ -108,6 +120,38 @@ GpuFrameMetrics reduce_tiles(const TileOutHost* tiles, size_t ntiles) {
   return out;
 }
 
+void reduce_ssimu2(const S2TileHost* pair_tiles, int num_scales,
+                   const int sw[6], const int sh[6],
+                   const uint32_t tx[6], const uint32_t ty[6],
+                   const uint32_t tbase[6], GpuFrameMetrics& out) {
+  constexpr double kScaleW[6] = {0.22, 0.28, 0.22, 0.14, 0.09, 0.05};
+  constexpr double kChanW[3] = {0.16, 0.74, 0.10};
+  double total_ssim = 0.0, total_ring = 0.0, total_smooth = 0.0, scale_w_sum = 0.0;
+  for (int s = 0; s < num_scales; ++s) {
+    const double inv_n = 1.0 / (static_cast<double>(sw[s]) * sh[s]);
+    const uint32_t ntiles = tx[s] * ty[s];
+    const S2TileHost* st = pair_tiles + tbase[s];
+    double sums[18]{};
+    for (uint32_t t = 0; t < ntiles; ++t) {
+      for (int k = 0; k < 18; ++k) sums[k] += static_cast<double>(st[t].v[k]);
+    }
+    scale_w_sum += kScaleW[s];
+    for (int c = 0; c < 3; ++c) {
+      const double w_sc = kScaleW[s] * kChanW[c];
+      const int o = c * 6;
+      total_ssim += w_sc * (0.55 * (sums[o + 0] * inv_n) + 0.45 * std::pow(sums[o + 1] * inv_n, 0.25));
+      total_ring += w_sc * (0.55 * (sums[o + 2] * inv_n) + 0.45 * std::pow(sums[o + 3] * inv_n, 0.25));
+      total_smooth += w_sc * (0.55 * (sums[o + 4] * inv_n) + 0.45 * std::pow(sums[o + 5] * inv_n, 0.25));
+    }
+  }
+  const double norm = (scale_w_sum > 0.0) ? (1.0 / scale_w_sum) : 1.0;
+  out.ssimu2_ssim_loss = total_ssim * norm;
+  out.ssimu2_ringing = total_ring * norm;
+  out.ssimu2_smoothing = total_smooth * norm;
+  const double d = 1.65 * out.ssimu2_ssim_loss + 0.42 * out.ssimu2_ringing + 0.52 * out.ssimu2_smoothing;
+  out.ssimu2_score = (d <= 1e-12) ? 100.0 : (100.0 - 118.0 * std::pow(d, 0.62) - 42.0 * d);
+}
+
 }  // namespace
 
 void VulkanComputeEngine::pack_linear_rgb(const color::Image3F& img, float* dst) noexcept {
@@ -137,21 +181,35 @@ struct VulkanComputeEngine::Impl {
   VkDescriptorSetLayout dsl_xyb = VK_NULL_HANDLE;
   VkPipelineLayout pl_xyb = VK_NULL_HANDLE;
   VkPipeline pipe_xyb = VK_NULL_HANDLE;
+  VkPipelineLayout pl_down = VK_NULL_HANDLE;
+  VkPipeline pipe_down = VK_NULL_HANDLE;
   VkDescriptorSetLayout dsl_tile = VK_NULL_HANDLE;
   VkPipelineLayout pl_tile = VK_NULL_HANDLE;
   VkPipeline pipe_tile = VK_NULL_HANDLE;
+  VkPipelineLayout pl_s2 = VK_NULL_HANDLE;
+  VkPipeline pipe_s2 = VK_NULL_HANDLE;
 
   VkDescriptorPool dpool = VK_NULL_HANDLE;
   VkDescriptorSet ds_xyb_src = VK_NULL_HANDLE;
   VkDescriptorSet ds_xyb_enc = VK_NULL_HANDLE;
+  VkDescriptorSet ds_down_0_src = VK_NULL_HANDLE;
+  VkDescriptorSet ds_down_0_enc = VK_NULL_HANDLE;
+  VkDescriptorSet ds_down_ping_src[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDescriptorSet ds_down_ping_enc[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDescriptorSet ds_xyb_ds_src[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDescriptorSet ds_xyb_ds_enc[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
   VkDescriptorSet ds_tile = VK_NULL_HANDLE;
+  VkDescriptorSet ds_s2 = VK_NULL_HANDLE;
 
   // Staging (HOST_VISIBLE) + Compute (DEVICE_LOCAL VRAM) batched rings
-  GpuBuffer stg_src_rgb, stg_enc_rgb, stg_xyb_read, stg_tiles;
+  GpuBuffer stg_src_rgb, stg_enc_rgb, stg_xyb_read, stg_tiles, stg_s2_tiles;
   GpuBuffer dev_src_rgb, dev_enc_rgb, dev_src_xyb, dev_enc_xyb, dev_tiles;
+  GpuBuffer dev_ds_src[2], dev_ds_enc[2], dev_s2_tiles;
 
   int alloc_w = 0, alloc_h = 0, alloc_cap = 0;
-  VkDeviceSize img_stride = 0, tile_stride = 0;
+  VkDeviceSize img_stride = 0, ds_stride = 0, tile_stride = 0;
+  int s2_num_scales = 0, s2_w[6]{}, s2_h[6]{};
+  uint32_t s2_tx[6]{}, s2_ty[6]{}, s2_tile_base[6]{}, s2_tiles_per_pair = 0;
   int res_w = 0, res_h = 0;
   int pending_pairs = 0, pending_ntiles = 0;
 
@@ -159,15 +217,22 @@ struct VulkanComputeEngine::Impl {
     if (device) {
       vkDeviceWaitIdle(device);
       stg_src_rgb.destroy(device); stg_enc_rgb.destroy(device);
-      stg_xyb_read.destroy(device); stg_tiles.destroy(device);
+      stg_xyb_read.destroy(device); stg_tiles.destroy(device); stg_s2_tiles.destroy(device);
       dev_src_rgb.destroy(device); dev_enc_rgb.destroy(device);
       dev_src_xyb.destroy(device); dev_enc_xyb.destroy(device); dev_tiles.destroy(device);
+      dev_ds_src[0].destroy(device); dev_ds_src[1].destroy(device);
+      dev_ds_enc[0].destroy(device); dev_ds_enc[1].destroy(device);
+      dev_s2_tiles.destroy(device);
       if (dpool) vkDestroyDescriptorPool(device, dpool, nullptr);
       if (pipe_xyb) vkDestroyPipeline(device, pipe_xyb, nullptr);
       if (pl_xyb) vkDestroyPipelineLayout(device, pl_xyb, nullptr);
+      if (pipe_down) vkDestroyPipeline(device, pipe_down, nullptr);
+      if (pl_down) vkDestroyPipelineLayout(device, pl_down, nullptr);
       if (dsl_xyb) vkDestroyDescriptorSetLayout(device, dsl_xyb, nullptr);
       if (pipe_tile) vkDestroyPipeline(device, pipe_tile, nullptr);
       if (pl_tile) vkDestroyPipelineLayout(device, pl_tile, nullptr);
+      if (pipe_s2) vkDestroyPipeline(device, pipe_s2, nullptr);
+      if (pl_s2) vkDestroyPipelineLayout(device, pl_s2, nullptr);
       if (dsl_tile) vkDestroyDescriptorSetLayout(device, dsl_tile, nullptr);
       if (fence) vkDestroyFence(device, fence, nullptr);
       if (cmd_pool) vkDestroyCommandPool(device, cmd_pool, nullptr);
@@ -182,12 +247,33 @@ struct VulkanComputeEngine::Impl {
     }
     const int new_cap = std::max(cap, alloc_cap);
     const VkDeviceSize raw_img = static_cast<VkDeviceSize>(w) * h * 3 * sizeof(float);
+    const VkDeviceSize raw_ds = static_cast<VkDeviceSize>(std::max(1, w / 2)) *
+                                std::max(1, h / 2) * 3 * sizeof(float);
     const uint32_t tx = (w + 15) / 16, ty = (h + 15) / 16;
     const VkDeviceSize raw_tile = static_cast<VkDeviceSize>(tx) * ty * sizeof(TileOutHost);
     img_stride = align_up(raw_img, min_align);
+    ds_stride = align_up(raw_ds, min_align);
     tile_stride = align_up(raw_tile, min_align);
+
+    s2_num_scales = 0; s2_tiles_per_pair = 0;
+    int sw = w, sh = h;
+    for (int s = 0; s < 6; ++s) {
+      if (sw < 8 || sh < 8) break;
+      s2_w[s] = sw; s2_h[s] = sh;
+      s2_tx[s] = static_cast<uint32_t>((sw + 15) / 16);
+      s2_ty[s] = static_cast<uint32_t>((sh + 15) / 16);
+      s2_tile_base[s] = s2_tiles_per_pair;
+      s2_tiles_per_pair += s2_tx[s] * s2_ty[s];
+      ++s2_num_scales;
+      sw = std::max(1, sw / 2);
+      sh = std::max(1, sh / 2);
+    }
+
     const VkDeviceSize tot_img = img_stride * new_cap;
+    const VkDeviceSize tot_ds = ds_stride * new_cap;
     const VkDeviceSize tot_tile = tile_stride * new_cap;
+    const VkDeviceSize tot_s2 = std::max<VkDeviceSize>(
+        256, static_cast<VkDeviceSize>(s2_tiles_per_pair) * new_cap * sizeof(S2TileHost));
 
     const VkBufferUsageFlags stg_u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const VkBufferUsageFlags dev_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -196,16 +282,23 @@ struct VulkanComputeEngine::Impl {
         !create_buffer(phys, device, tot_img, stg_u, false, stg_enc_rgb) ||
         !create_buffer(phys, device, img_stride, stg_u, false, stg_xyb_read) ||
         !create_buffer(phys, device, tot_tile, stg_u, false, stg_tiles) ||
+        !create_buffer(phys, device, tot_s2, stg_u, false, stg_s2_tiles) ||
         !create_buffer(phys, device, tot_img, dev_u, true, dev_src_rgb) ||
         !create_buffer(phys, device, tot_img, dev_u, true, dev_enc_rgb) ||
         !create_buffer(phys, device, tot_img, dev_u, true, dev_src_xyb) ||
         !create_buffer(phys, device, tot_img, dev_u, true, dev_enc_xyb) ||
-        !create_buffer(phys, device, tot_tile, dev_u, true, dev_tiles)) {
+        !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_src[0]) ||
+        !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_src[1]) ||
+        !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_enc[0]) ||
+        !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_enc[1]) ||
+        !create_buffer(phys, device, tot_tile, dev_u, true, dev_tiles) ||
+        !create_buffer(phys, device, tot_s2, dev_u, true, dev_s2_tiles)) {
       return false;
     }
 
-    auto bind2 = [&](VkDescriptorSet ds, const GpuBuffer& b0, const GpuBuffer& b1) {
-      VkDescriptorBufferInfo info[2] = {{b0.buf, 0, img_stride}, {b1.buf, 0, img_stride}};
+    auto bind2 = [&](VkDescriptorSet ds, const GpuBuffer& b0, VkDeviceSize r0,
+                     const GpuBuffer& b1, VkDeviceSize r1) {
+      VkDescriptorBufferInfo info[2] = {{b0.buf, 0, r0}, {b1.buf, 0, r1}};
       VkWriteDescriptorSet wr[2]{};
       for (int i = 0; i < 2; ++i) {
         wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, static_cast<uint32_t>(i),
@@ -213,17 +306,31 @@ struct VulkanComputeEngine::Impl {
       }
       vkUpdateDescriptorSets(device, 2, wr, 0, nullptr);
     };
-    bind2(ds_xyb_src, dev_src_rgb, dev_src_xyb);
-    bind2(ds_xyb_enc, dev_enc_rgb, dev_enc_xyb);
+    bind2(ds_xyb_src, dev_src_rgb, img_stride, dev_src_xyb, img_stride);
+    bind2(ds_xyb_enc, dev_enc_rgb, img_stride, dev_enc_xyb, img_stride);
+    bind2(ds_down_0_src, dev_src_rgb, img_stride, dev_ds_src[0], ds_stride);
+    bind2(ds_down_0_enc, dev_enc_rgb, img_stride, dev_ds_enc[0], ds_stride);
+    bind2(ds_down_ping_src[0], dev_ds_src[0], ds_stride, dev_ds_src[1], ds_stride);
+    bind2(ds_down_ping_src[1], dev_ds_src[1], ds_stride, dev_ds_src[0], ds_stride);
+    bind2(ds_down_ping_enc[0], dev_ds_enc[0], ds_stride, dev_ds_enc[1], ds_stride);
+    bind2(ds_down_ping_enc[1], dev_ds_enc[1], ds_stride, dev_ds_enc[0], ds_stride);
+    bind2(ds_xyb_ds_src[0], dev_ds_src[0], ds_stride, dev_src_xyb, img_stride);
+    bind2(ds_xyb_ds_src[1], dev_ds_src[1], ds_stride, dev_src_xyb, img_stride);
+    bind2(ds_xyb_ds_enc[0], dev_ds_enc[0], ds_stride, dev_enc_xyb, img_stride);
+    bind2(ds_xyb_ds_enc[1], dev_ds_enc[1], ds_stride, dev_enc_xyb, img_stride);
 
-    VkDescriptorBufferInfo tinfo[3] = {
-        {dev_src_xyb.buf, 0, img_stride}, {dev_enc_xyb.buf, 0, img_stride}, {dev_tiles.buf, 0, tile_stride}};
-    VkWriteDescriptorSet twr[3]{};
-    for (int i = 0; i < 3; ++i) {
-      twr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_tile, static_cast<uint32_t>(i),
-                0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, nullptr, &tinfo[i], nullptr};
-    }
-    vkUpdateDescriptorSets(device, 3, twr, 0, nullptr);
+    auto bind3 = [&](VkDescriptorSet ds, const GpuBuffer& b0, const GpuBuffer& b1,
+                     const GpuBuffer& b2, VkDeviceSize r2) {
+      VkDescriptorBufferInfo info[3] = {{b0.buf, 0, img_stride}, {b1.buf, 0, img_stride}, {b2.buf, 0, r2}};
+      VkWriteDescriptorSet wr[3]{};
+      for (int i = 0; i < 3; ++i) {
+        wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, static_cast<uint32_t>(i),
+                 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, nullptr, &info[i], nullptr};
+      }
+      vkUpdateDescriptorSets(device, 3, wr, 0, nullptr);
+    };
+    bind3(ds_tile, dev_src_xyb, dev_enc_xyb, dev_tiles, tile_stride);
+    bind3(ds_s2, dev_src_xyb, dev_enc_xyb, dev_s2_tiles, tot_s2);
     alloc_w = w; alloc_h = h; alloc_cap = new_cap;
     return true;
   }
@@ -298,15 +405,8 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   if (vkCreateFence(im->device, &fci, nullptr, &im->fence) != VK_SUCCESS) return nullptr;
 
-  auto make_pipe = [&](const uint32_t* spv, size_t bytes, uint32_t nbuf, uint32_t push_bytes,
-                       VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe) -> bool {
-    std::vector<VkDescriptorSetLayoutBinding> b(nbuf);
-    for (uint32_t i = 0; i < nbuf; ++i) {
-      b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    }
-    VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dlci.bindingCount = nbuf; dlci.pBindings = b.data();
-    if (vkCreateDescriptorSetLayout(im->device, &dlci, nullptr, &dsl) != VK_SUCCESS) return false;
+  auto make_pipe_dsl = [&](const uint32_t* spv, size_t bytes, VkDescriptorSetLayout dsl,
+                           uint32_t push_bytes, VkPipelineLayout& pl, VkPipeline& pipe) -> bool {
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
@@ -324,22 +424,43 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
     vkDestroyShaderModule(im->device, mod, nullptr);
     return ok;
   };
+  auto make_dsl = [&](uint32_t nbuf, VkDescriptorSetLayout& dsl) -> bool {
+    std::vector<VkDescriptorSetLayoutBinding> b(nbuf);
+    for (uint32_t i = 0; i < nbuf; ++i) {
+      b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    }
+    VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dlci.bindingCount = nbuf; dlci.pBindings = b.data();
+    return vkCreateDescriptorSetLayout(im->device, &dlci, nullptr, &dsl) == VK_SUCCESS;
+  };
 
-  if (!make_pipe(kXybTransformSpv, sizeof(kXybTransformSpv), 2, 4, im->dsl_xyb, im->pl_xyb, im->pipe_xyb) ||
-      !make_pipe(kTileMetricsSpv, sizeof(kTileMetricsSpv), 3, 12, im->dsl_tile, im->pl_tile, im->pipe_tile)) {
+  if (!make_dsl(2, im->dsl_xyb) || !make_dsl(3, im->dsl_tile) ||
+      !make_pipe_dsl(kXybTransformSpv, sizeof(kXybTransformSpv), im->dsl_xyb, 4, im->pl_xyb, im->pipe_xyb) ||
+      !make_pipe_dsl(kDownsample2xSpv, sizeof(kDownsample2xSpv), im->dsl_xyb, 16, im->pl_down, im->pipe_down) ||
+      !make_pipe_dsl(kTileMetricsSpv, sizeof(kTileMetricsSpv), im->dsl_tile, 12, im->pl_tile, im->pipe_tile) ||
+      !make_pipe_dsl(kSsimu2ScaleSpv, sizeof(kSsimu2ScaleSpv), im->dsl_tile, 16, im->pl_s2, im->pipe_s2)) {
     return nullptr;
   }
 
-  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 12};
+  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 48};
   VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  dpci.maxSets = 4; dpci.poolSizeCount = 1; dpci.pPoolSizes = &ps;
+  dpci.maxSets = 16; dpci.poolSizeCount = 1; dpci.pPoolSizes = &ps;
   if (vkCreateDescriptorPool(im->device, &dpci, nullptr, &im->dpool) != VK_SUCCESS) return nullptr;
-  VkDescriptorSetLayout layouts[3] = {im->dsl_xyb, im->dsl_xyb, im->dsl_tile};
-  VkDescriptorSet sets[3]{};
+  VkDescriptorSetLayout layouts[14] = {
+      im->dsl_xyb, im->dsl_xyb, im->dsl_xyb, im->dsl_xyb, im->dsl_xyb, im->dsl_xyb,
+      im->dsl_xyb, im->dsl_xyb, im->dsl_xyb, im->dsl_xyb, im->dsl_xyb, im->dsl_xyb,
+      im->dsl_tile, im->dsl_tile};
+  VkDescriptorSet sets[14]{};
   VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-  dsai.descriptorPool = im->dpool; dsai.descriptorSetCount = 3; dsai.pSetLayouts = layouts;
+  dsai.descriptorPool = im->dpool; dsai.descriptorSetCount = 14; dsai.pSetLayouts = layouts;
   if (vkAllocateDescriptorSets(im->device, &dsai, sets) != VK_SUCCESS) return nullptr;
-  im->ds_xyb_src = sets[0]; im->ds_xyb_enc = sets[1]; im->ds_tile = sets[2];
+  im->ds_xyb_src = sets[0]; im->ds_xyb_enc = sets[1];
+  im->ds_down_0_src = sets[2]; im->ds_down_0_enc = sets[3];
+  im->ds_down_ping_src[0] = sets[4]; im->ds_down_ping_src[1] = sets[5];
+  im->ds_down_ping_enc[0] = sets[6]; im->ds_down_ping_enc[1] = sets[7];
+  im->ds_xyb_ds_src[0] = sets[8]; im->ds_xyb_ds_src[1] = sets[9];
+  im->ds_xyb_ds_enc[0] = sets[10]; im->ds_xyb_ds_enc[1] = sets[11];
+  im->ds_tile = sets[12]; im->ds_s2 = sets[13];
   return std::unique_ptr<VulkanComputeEngine>(new VulkanComputeEngine(std::move(im)));
 }
 
@@ -480,10 +601,87 @@ bool VulkanComputeEngine::submit_staged_batch_async(int num_pairs, int width, in
     vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_tile, 0, 1, &impl_->ds_tile, 3, o3);
     vkCmdDispatch(impl_->cmd, tx, ty, 1);
   }
+
+  // 6-scale SSIMULACRA2 pyramid on DEVICE_LOCAL VRAM (scale 0 reuses scale-0 XYB directly!)
+  if (impl_->s2_num_scales > 0) {
+    vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_s2);
+    for (int p = 0; p < num_pairs; ++p) {
+      const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
+      const uint32_t o3[3] = {ioff, ioff, 0u};
+      const uint32_t s2_pc[4] = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), tx,
+                                 static_cast<uint32_t>(p) * impl_->s2_tiles_per_pair};
+      vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_s2, 0, 1, &impl_->ds_s2, 3, o3);
+      vkCmdPushConstants(impl_->cmd, impl_->pl_s2, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, s2_pc);
+      vkCmdDispatch(impl_->cmd, tx, ty, 1);
+    }
+
+    VkMemoryBarrier b_rw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    for (int s = 1; s < impl_->s2_num_scales; ++s) {
+      vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b_rw, 0, nullptr, 0, nullptr);
+      const int dst_k = (s - 1) & 1;
+      const uint32_t down_pc[4] = {static_cast<uint32_t>(impl_->s2_w[s - 1]),
+                                   static_cast<uint32_t>(impl_->s2_h[s - 1]),
+                                   static_cast<uint32_t>(impl_->s2_w[s]),
+                                   static_cast<uint32_t>(impl_->s2_h[s])};
+      vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_down);
+      vkCmdPushConstants(impl_->cmd, impl_->pl_down, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, down_pc);
+      for (int p = 0; p < num_pairs; ++p) {
+        const uint32_t doff = static_cast<uint32_t>(p * impl_->ds_stride);
+        if (s == 1) {
+          const uint32_t o2[2] = {static_cast<uint32_t>(p * impl_->img_stride), doff};
+          vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_0_src, 2, o2);
+          vkCmdDispatch(impl_->cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
+          vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_0_enc, 2, o2);
+          vkCmdDispatch(impl_->cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
+        } else {
+          const int src_k = (s - 2) & 1;
+          const uint32_t o2[2] = {doff, doff};
+          vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_ping_src[src_k], 2, o2);
+          vkCmdDispatch(impl_->cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
+          vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_ping_enc[src_k], 2, o2);
+          vkCmdDispatch(impl_->cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
+        }
+      }
+      vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
+      const uint32_t count_s = static_cast<uint32_t>(impl_->s2_w[s] * impl_->s2_h[s]);
+      vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_xyb);
+      vkCmdPushConstants(impl_->cmd, impl_->pl_xyb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &count_s);
+      for (int p = 0; p < num_pairs; ++p) {
+        const uint32_t o2[2] = {static_cast<uint32_t>(p * impl_->ds_stride),
+                                static_cast<uint32_t>(p * impl_->img_stride)};
+        vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_ds_src[dst_k], 2, o2);
+        vkCmdDispatch(impl_->cmd, (count_s + 255) / 256, 1, 1);
+        vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_ds_enc[dst_k], 2, o2);
+        vkCmdDispatch(impl_->cmd, (count_s + 255) / 256, 1, 1);
+      }
+      vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
+      vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_s2);
+      for (int p = 0; p < num_pairs; ++p) {
+        const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
+        const uint32_t o3[3] = {ioff, ioff, 0u};
+        const uint32_t s2_pc[4] = {static_cast<uint32_t>(impl_->s2_w[s]),
+                                   static_cast<uint32_t>(impl_->s2_h[s]), impl_->s2_tx[s],
+                                   static_cast<uint32_t>(p) * impl_->s2_tiles_per_pair + impl_->s2_tile_base[s]};
+        vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_s2, 0, 1, &impl_->ds_s2, 3, o3);
+        vkCmdPushConstants(impl_->cmd, impl_->pl_s2, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, s2_pc);
+        vkCmdDispatch(impl_->cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
+      }
+    }
+  }
+
   VkMemoryBarrier b3{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
   vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b3, 0, nullptr, 0, nullptr);
   VkBufferCopy cp_out{0, 0, copy_tile};
   vkCmdCopyBuffer(impl_->cmd, impl_->dev_tiles.buf, impl_->stg_tiles.buf, 1, &cp_out);
+  if (impl_->s2_tiles_per_pair > 0) {
+    VkBufferCopy cp_s2{0, 0, static_cast<VkDeviceSize>(impl_->s2_tiles_per_pair) * num_pairs * sizeof(S2TileHost)};
+    vkCmdCopyBuffer(impl_->cmd, impl_->dev_s2_tiles.buf, impl_->stg_s2_tiles.buf, 1, &cp_s2);
+  }
   vkEndCommandBuffer(impl_->cmd);
 
   if (!impl_->submit(false)) return false;
@@ -510,9 +708,16 @@ std::vector<GpuFrameMetrics> VulkanComputeEngine::collect_batch_results() {
   if (vkWaitForFences(impl_->device, 1, &impl_->fence, VK_TRUE, 5'000'000'000ULL) != VK_SUCCESS) return out;
   out.reserve(static_cast<size_t>(n));
   const auto* base = static_cast<const uint8_t*>(impl_->stg_tiles.mapped);
+  const auto* s2_base = static_cast<const S2TileHost*>(impl_->stg_s2_tiles.mapped);
   for (int p = 0; p < n; ++p) {
     const auto* tiles = reinterpret_cast<const TileOutHost*>(base + p * impl_->tile_stride);
-    out.push_back(reduce_tiles(tiles, static_cast<size_t>(impl_->pending_ntiles)));
+    auto m = reduce_tiles(tiles, static_cast<size_t>(impl_->pending_ntiles));
+    if (impl_->s2_num_scales > 0) {
+      reduce_ssimu2(s2_base + static_cast<size_t>(p) * impl_->s2_tiles_per_pair,
+                    impl_->s2_num_scales, impl_->s2_w, impl_->s2_h,
+                    impl_->s2_tx, impl_->s2_ty, impl_->s2_tile_base, m);
+    }
+    out.push_back(m);
   }
   return out;
 }
