@@ -1,0 +1,14 @@
+build/
+out/
+.vs/
+*.user
+*.spv
+*.ffindex
+*.lwi
+*.bsindex
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
