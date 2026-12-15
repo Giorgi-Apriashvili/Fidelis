@@ -106,15 +106,28 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
   REQUIRE(out_info.find("320x192") != std::string::npos);
   REQUIRE(out_info.find("AviSynth+") != std::string::npos);
 
-  // 2. Test `fidelis check source.avs enc_mid.mkv enc_high.mkv enc_low.mkv --json report.json`
+  // 2. Test `fidelis check source.avs enc_mid.mkv enc_high.mkv enc_low.mkv --json report.json --log`
+  const fs::path default_log = dir / "source_fidelis_check.log";
   std::string check_cmd = "\"" + cli.string() + "\" check \"" + src_avs.string() + "\" \"" +
                           enc_mid.string() + "\" \"" + enc_hi.string() + "\" \"" +
-                          enc_lo.string() + "\" --json \"" + rep_json.string() + "\" --no-progress";
+                          enc_lo.string() + "\" --json \"" + rep_json.string() + "\" --log --no-progress";
   auto [rc_chk, out_chk] = run_cmd_capture(check_cmd);
   REQUIRE(rc_chk == 0);
   REQUIRE(fs::exists(rep_json));
+  REQUIRE(fs::exists(default_log));
   for (char ch : out_chk) REQUIRE(static_cast<unsigned char>(ch) < 128);
   std::cout << out_chk << "\n";
+
+  {
+    std::ifstream lfs(default_log);
+    std::stringstream lbuf;
+    lbuf << lfs.rdbuf();
+    std::string log_txt = lbuf.str();
+    REQUIRE(log_txt.find("Fidelis v0.1.0 | Source: source.avs") != std::string::npos);
+    REQUIRE(log_txt.find("Worst Scene Windows (Diagnostic Breakdown):") != std::string::npos);
+    REQUIRE(log_txt.find("enc_high.mkv") != std::string::npos);
+    for (char ch : log_txt) REQUIRE(static_cast<unsigned char>(ch) < 128);
+  }
 
   std::string js;
   {
@@ -130,13 +143,25 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
   REQUIRE(s_hi > s_mid + 3.0);
   REQUIRE(s_mid > s_lo + 5.0);
 
-  // 3. Test uncropped letterboxed source.mkv vs cropped enc_high.mkv (auto-crop warning!)
+  // 3. Test uncropped letterboxed source.mkv vs cropped enc_high.mkv (auto-crop warning + custom --log path!)
+  const fs::path custom_log = dir / "logs" / "custom_check.log";
   std::string auto_cmd = "\"" + cli.string() + "\" check \"" + src_mkv.string() + "\" \"" +
-                         enc_hi.string() + "\" --json \"" + rep_auto.string() + "\" --no-progress";
+                         enc_hi.string() + "\" --json \"" + rep_auto.string() + "\" --log \"" +
+                         custom_log.string() + "\" --no-progress";
   auto [rc_auto, out_auto] = run_cmd_capture(auto_cmd);
   REQUIRE(rc_auto == 0);
   REQUIRE(out_auto.find("[WARN]") != std::string::npos);
   REQUIRE(out_auto.find("auto-cropped") != std::string::npos);
+  REQUIRE(fs::exists(custom_log));
+  {
+    std::ifstream lfs2(custom_log);
+    std::stringstream lbuf2;
+    lbuf2 << lfs2.rdbuf();
+    std::string log_txt2 = lbuf2.str();
+    REQUIRE(log_txt2.find("[WARN]") != std::string::npos);
+    REQUIRE(log_txt2.find("auto-cropped") != std::string::npos);
+    REQUIRE(log_txt2.find("Worst Scene Windows") != std::string::npos);
+  }
 
   double s_hi_auto = -1.0;
   {

@@ -6,7 +6,9 @@
 #include "fidelis/metrics/grain_texture.hpp"
 
 #include <format>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -24,6 +26,7 @@ void print_help() {
       "  fidelis info  <input>  [--decoder auto|avs|ffmpeg|y4m]\n\n"
       "Options:\n"
       "  --json <file>               Export full metrics & worst scenes to JSON\n"
+      "  --log [file]                Write human-readable check log (default: <source>_fidelis_check.log)\n"
       "  --backend <auto|vulkan|cpu> Compute backend (default: auto)\n"
       "  --decoder <auto|avs|ffmpeg> Container decoder preference (default: auto)\n"
       "  --start <frame>             Start frame index (default: 0)\n"
@@ -72,6 +75,55 @@ int run_info(const cli::ParsedArgs& args) {
   return 0;
 }
 
+std::string format_human_report(const std::filesystem::path& source_path,
+                                const grading::GradeSessionResult& res) {
+  std::ostringstream o;
+  const auto& m = res.source_meta;
+  o << "=====================================================================================\n";
+  o << std::format("Fidelis v0.1.0 | Source: {} ({}x{}, {:.3f} fps, {}-bit, {})\n",
+                   source_path.filename().string(), m.width, m.height, m.fps(),
+                   m.bit_depth, res.source_backend);
+  o << std::format("Compute: {} | Content Profile: {} | Evaluated: {} frames\n",
+                   res.compute_backend, metrics::grain_regime_name(res.dominant_regime),
+                   res.frames_evaluated);
+  o << "=====================================================================================\n";
+
+  for (const auto& r : res.reports) {
+    for (const auto& w : r.warnings) {
+      o << std::format("[WARN] [{}] {}\n", r.encode_path, w);
+    }
+  }
+
+  o << std::format("\n{:<4} {:<24} {:>8}  {:<28} {:>7} {:>11} {:>6} {:>6} {:>6}\n",
+                   "Rank", "Encode", "Score", "Verdict Tier", "CVVDP",
+                   "SSIMU2(M/P5)", "Grain", "Shad%", "Peak");
+  o << std::string(107, '-') << "\n";
+
+  for (size_t i = 0; i < res.reports.size(); ++i) {
+    const auto& r = res.reports[i];
+    std::string label = r.encode_path;
+    if (label.size() > 24) label = label.substr(0, 21) + "...";
+    o << std::format("#{:<3} {:<24} {:>8.2f}  {:<28} {:>7.3f} {:>5.1f}/{:<5.1f} {:>6.1f} {:>5.1f}% {:>6.2f}\n",
+                     i + 1, label, r.transparency_score,
+                     grading::transparency_tier_name(r.tier), r.cvvdp_jod_mean,
+                     r.ssimulacra2_mean, r.ssimulacra2_p5, r.grain_fidelity_mean,
+                     r.shadow_grain_retention * 100.0, r.butteraugli_peak_p99);
+  }
+
+  o << "\nWorst Scene Windows (Diagnostic Breakdown):\n";
+  for (const auto& r : res.reports) {
+    o << std::format("  {}\n", r.encode_path);
+    int shown = 0;
+    for (const auto& ww : r.worst_windows) {
+      if (shown++ >= 3) break;
+      o << std::format("    [{} | frames {:>5}-{:<5}] score {:>6.2f} - {}\n",
+                       cli::format_timestamp(ww.start_sec), ww.start_frame, ww.end_frame,
+                       ww.window_score, ww.diagnosis);
+    }
+  }
+  return o.str();
+}
+
 int run_check(cli::ParsedArgs& args) {
   if (!args.no_progress) {
     args.opts.on_progress = [](int done, int total, double fps) {
@@ -91,48 +143,21 @@ int run_check(cli::ParsedArgs& args) {
     return 1;
   }
 
-  const auto& m = res->source_meta;
-  std::cout << "=====================================================================================\n";
-  std::cout << std::format("Fidelis v0.1.0 | Source: {} ({}x{}, {:.3f} fps, {}-bit, {})\n",
-                           args.source.filename().string(), m.width, m.height, m.fps(),
-                           m.bit_depth, res->source_backend);
-  std::cout << std::format("Compute: {} | Content Profile: {} | Evaluated: {} frames\n",
-                           res->compute_backend, metrics::grain_regime_name(res->dominant_regime),
-                           res->frames_evaluated);
-  std::cout << "=====================================================================================\n";
+  const std::string report_text = format_human_report(args.source, *res);
+  std::cout << report_text;
 
-  for (const auto& r : res->reports) {
-    for (const auto& w : r.warnings) {
-      std::cout << std::format("[WARN] [{}] {}\n", r.encode_path, w);
+  if (args.write_log) {
+    const auto log_path = cli::resolve_log_path(args);
+    if (log_path.has_parent_path()) {
+      std::error_code ec;
+      std::filesystem::create_directories(log_path.parent_path(), ec);
     }
-  }
-
-  std::cout << std::format("\n{:<4} {:<24} {:>8}  {:<28} {:>7} {:>11} {:>6} {:>6} {:>6}\n",
-                           "Rank", "Encode", "Score", "Verdict Tier", "CVVDP",
-                           "SSIMU2(M/P5)", "Grain", "Shad%", "Peak");
-  std::cout << std::string(107, '-') << "\n";
-
-  for (size_t i = 0; i < res->reports.size(); ++i) {
-    const auto& r = res->reports[i];
-    std::string label = r.encode_path;
-    if (label.size() > 24) label = label.substr(0, 21) + "...";
-    std::cout << std::format("#{:<3} {:<24} {:>8.2f}  {:<28} {:>7.3f} {:>5.1f}/{:<5.1f} {:>6.1f} {:>5.1f}% {:>6.2f}\n",
-                             i + 1, label, r.transparency_score,
-                             grading::transparency_tier_name(r.tier), r.cvvdp_jod_mean,
-                             r.ssimulacra2_mean, r.ssimulacra2_p5, r.grain_fidelity_mean,
-                             r.shadow_grain_retention * 100.0, r.butteraugli_peak_p99);
-  }
-
-  std::cout << "\nWorst Scene Windows (Diagnostic Breakdown):\n";
-  for (const auto& r : res->reports) {
-    std::cout << std::format("  {}\n", r.encode_path);
-    int shown = 0;
-    for (const auto& ww : r.worst_windows) {
-      if (shown++ >= 3) break;
-      std::cout << std::format("    [{} | frames {:>5}-{:<5}] score {:>6.2f} - {}\n",
-                               cli::format_timestamp(ww.start_sec), ww.start_frame, ww.end_frame,
-                               ww.window_score, ww.diagnosis);
+    std::ofstream ofs(log_path);
+    if (!ofs || !(ofs << report_text)) {
+      std::cerr << "[ERROR] Failed to write log report: " << log_path.string() << "\n";
+      return 1;
     }
+    std::cout << "\nLog report written to: " << log_path.string() << "\n";
   }
 
   if (args.json_out.has_value()) {

@@ -2,6 +2,7 @@
 
 #include "fidelis/grading/transparency_grader.hpp"
 
+#include <cctype>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -20,9 +21,33 @@ struct ParsedArgs {
   std::filesystem::path source;
   std::vector<std::filesystem::path> encodes;
   std::optional<std::filesystem::path> json_out;
+  bool write_log = false;
+  std::optional<std::filesystem::path> log_out;
   bool no_progress = false;
   grading::GradeOptions opts;
 };
+
+inline bool is_video_or_script_path(std::string_view sv) {
+  std::string ext = std::filesystem::path(sv).extension().string();
+  for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext == ".avs" || ext == ".vpy" || ext == ".mkv" || ext == ".mp4" ||
+         ext == ".m2ts" || ext == ".ts" || ext == ".avi" || ext == ".mov" ||
+         ext == ".webm" || ext == ".y4m" || ext == ".yuv";
+}
+
+inline std::filesystem::path resolve_log_path(const ParsedArgs& args) {
+  const std::string default_name = args.source.stem().string() + "_fidelis_check.log";
+  if (args.log_out.has_value()) {
+    const auto& p = *args.log_out;
+    std::error_code ec;
+    if (p.filename().empty() || std::filesystem::is_directory(p, ec)) {
+      return p / default_name;
+    }
+    return p;
+  }
+  const auto dir = args.source.parent_path();
+  return dir.empty() ? std::filesystem::path(default_name) : (dir / default_name);
+}
 
 inline std::expected<core::CropRect, std::string> parse_crop_rect(std::string_view s) {
   int vals[4] = {};
@@ -62,6 +87,20 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
     if (a == "--json") {
       auto v = need_val(a); if (!v) return std::unexpected(v.error());
       out.json_out = std::filesystem::path(*v);
+    } else if (a == "--log") {
+      out.write_log = true;
+      if (i + 1 < argc) {
+        std::string_view nxt(argv[i + 1]);
+        if (nxt.empty()) return std::unexpected("Invalid empty path passed to --log");
+        if (!nxt.starts_with("-") && !is_video_or_script_path(nxt)) {
+          out.log_out = std::filesystem::path(argv[++i]);
+        }
+      }
+    } else if (a.starts_with("--log=")) {
+      std::string_view val = a.substr(6);
+      if (val.empty()) return std::unexpected("Invalid empty path passed to --log=");
+      out.write_log = true;
+      out.log_out = std::filesystem::path(val);
     } else if (a == "--backend") {
       auto v = need_val(a); if (!v) return std::unexpected(v.error());
       if (*v == "auto") out.opts.backend = grading::ComputeBackendPref::Auto;
