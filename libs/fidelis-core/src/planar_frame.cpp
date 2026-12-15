@@ -105,7 +105,12 @@ void PlanarFrame::allocate(int width, int height, PixelFormat fmt, SampleType st
     stride_[p] = (raw_row + kSimdAlignment - 1) & ~(kSimdAlignment - 1);
     const size_t total = stride_[p] * static_cast<size_t>(plane_h_[p]);
     planes_[p] = static_cast<uint8_t*>(aligned_alloc_bytes(total));
-    std::memset(planes_[p], 0, total);
+    const size_t pad = stride_[p] - raw_row;
+    if (pad > 0) {
+      for (int y = 0; y < plane_h_[p]; ++y) {
+        std::memset(planes_[p] + static_cast<size_t>(y) * stride_[p] + raw_row, 0, pad);
+      }
+    }
   }
 }
 

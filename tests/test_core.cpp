@@ -1,7 +1,11 @@
+#include "fidelis/core/thread_pool.hpp"
 #include "fidelis/core/types.hpp"
 #include "fidelis_test.hpp"
 
+#include <atomic>
 #include <cstdint>
+#include <stdexcept>
+#include <vector>
 
 using namespace fidelis::core;
 
@@ -57,4 +61,30 @@ FIDELIS_TEST(metadata_helpers) {
   REQUIRE(meta.subsampling_x() == 1);
   REQUIRE(meta.subsampling_y() == 1);
   REQUIRE(meta.bytes_per_sample() == 2);
+}
+
+FIDELIS_TEST(thread_pool_parallel_for_and_exceptions) {
+  for (int nt : {1, 4, 16}) {
+    ThreadPool pool(nt);
+    REQUIRE(pool.num_threads() == nt);
+    std::vector<int> out(512, 0);
+    std::atomic<bool> bad_wid{false};
+    pool.parallel_for(512, [&](int idx, int wid) {
+      if (wid < 0 || wid >= nt) bad_wid.store(true);
+      out[static_cast<size_t>(idx)] = idx * 3 + 1;
+    });
+    REQUIRE(!bad_wid.load());
+    for (int i = 0; i < 512; ++i) REQUIRE(out[static_cast<size_t>(i)] == i * 3 + 1);
+  }
+
+  ThreadPool pool(4);
+  bool caught = false;
+  try {
+    pool.parallel_for(16, [](int idx, int) {
+      if (idx == 7) throw std::runtime_error("boom");
+    });
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  REQUIRE(caught);
 }

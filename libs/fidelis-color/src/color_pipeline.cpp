@@ -44,9 +44,14 @@ void Image3F::allocate(int width, int height) {
   height_ = height;
   stride_ = (static_cast<size_t>(width) + 15u) & ~size_t{15u};
   const size_t bytes = stride_ * static_cast<size_t>(height) * sizeof(float);
+  const size_t tail_bytes = (stride_ - static_cast<size_t>(width)) * sizeof(float);
   for (int c = 0; c < 3; ++c) {
     ch_[c] = static_cast<float*>(core::aligned_alloc_bytes(bytes));
-    std::memset(ch_[c], 0, bytes);
+    if (tail_bytes > 0) {
+      for (int y = 0; y < height; ++y) {
+        std::memset(ch_[c] + static_cast<size_t>(y) * stride_ + width, 0, tail_bytes);
+      }
+    }
   }
 }
 
