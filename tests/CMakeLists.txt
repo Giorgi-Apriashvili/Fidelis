@@ -5,3 +5,7 @@ add_test(NAME test_core COMMAND test_core)
 add_executable(test_color test_color.cpp)
 target_link_libraries(test_color PRIVATE fidelis-color)
 add_test(NAME test_color COMMAND test_color)
+
+add_executable(test_io_avs test_io_avs.cpp)
+target_link_libraries(test_io_avs PRIVATE fidelis-io)
+add_test(NAME test_io_avs COMMAND test_io_avs)
