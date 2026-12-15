@@ -57,75 +57,117 @@ void PlaneF::allocate(int width, int height) {
 void gaussian_blur_plane(const float* src, int w, int h, size_t src_stride,
                          float* dst, size_t dst_stride, PlaneF& tmp, float sigma) {
   const int radius = std::clamp(static_cast<int>(std::ceil(3.0f * sigma)), 1, 16);
-  float kernel[33];
-  float sum = 0.0f;
+  float w_sym[17];
+  w_sym[0] = 1.0f;
+  float sum = 1.0f;
   const float inv_2s2 = 0.5f / (sigma * sigma);
-  for (int i = -radius; i <= radius; ++i) {
-    float v = std::exp(-static_cast<float>(i * i) * inv_2s2);
-    kernel[i + radius] = v;
-    sum += v;
+  for (int k = 1; k <= radius; ++k) {
+    const float v = std::exp(-static_cast<float>(k * k) * inv_2s2);
+    w_sym[k] = v;
+    sum += 2.0f * v;
   }
   const float inv_sum = 1.0f / sum;
-  for (int i = 0; i <= 2 * radius; ++i) kernel[i] *= inv_sum;
+  for (int k = 0; k <= radius; ++k) w_sym[k] *= inv_sum;
 
-  tmp.allocate(w, h);
-  const size_t ts = tmp.stride();
+  // L2-resident 64-row circular ring buffer (radius <= 16 => span <= 33 < 64)
+  constexpr int kRingH = 64;
+  constexpr int kRingMask = kRingH - 1;
+  tmp.allocate(w, kRingH);
 
-  // Horizontal pass
-  for (int y = 0; y < h; ++y) {
-    const float* srow = src + static_cast<size_t>(y) * src_stride;
-    float* trow = tmp.row(y);
-    const int x_mid_start = std::min(radius, w);
-    const int x_mid_end = std::max(x_mid_start, w - radius);
+  const int x_mid_start = std::min(radius, w);
+  const int x_mid_end = std::max(x_mid_start, w - radius);
+  const __m256 vw0 = _mm256_set1_ps(w_sym[0]);
+  __m256 vwk[17];
+  for (int k = 1; k <= radius; ++k) vwk[k] = _mm256_set1_ps(w_sym[k]);
+
+  auto blur_h_row = [&](int sy) {
+    const float* srow = src + static_cast<size_t>(sy) * src_stride;
+    float* trow = tmp.row(sy & kRingMask);
 
     for (int x = 0; x < x_mid_start; ++x) {
-      float acc = 0.0f;
-      for (int k = -radius; k <= radius; ++k) {
-        acc += srow[std::clamp(x + k, 0, w - 1)] * kernel[k + radius];
+      float acc = srow[x] * w_sym[0];
+      for (int k = 1; k <= radius; ++k) {
+        acc = std::fmaf(srow[std::clamp(x - k, 0, w - 1)] + srow[std::clamp(x + k, 0, w - 1)], w_sym[k], acc);
       }
       trow[x] = acc;
     }
     int x = x_mid_start;
+    for (; x + 16 <= x_mid_end; x += 16) {
+      __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(srow + x), vw0);
+      __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(srow + x + 8), vw0);
+      for (int k = 1; k <= radius; ++k) {
+        const __m256 p0 = _mm256_add_ps(_mm256_loadu_ps(srow + x - k), _mm256_loadu_ps(srow + x + k));
+        const __m256 p1 = _mm256_add_ps(_mm256_loadu_ps(srow + x + 8 - k), _mm256_loadu_ps(srow + x + 8 + k));
+        a0 = _mm256_fmadd_ps(p0, vwk[k], a0);
+        a1 = _mm256_fmadd_ps(p1, vwk[k], a1);
+      }
+      _mm256_storeu_ps(trow + x, a0);
+      _mm256_storeu_ps(trow + x + 8, a1);
+    }
     for (; x + 8 <= x_mid_end; x += 8) {
-      __m256 acc = _mm256_setzero_ps();
-      for (int k = -radius; k <= radius; ++k) {
-        acc = _mm256_fmadd_ps(_mm256_loadu_ps(srow + x + k), _mm256_set1_ps(kernel[k + radius]), acc);
+      __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(srow + x), vw0);
+      for (int k = 1; k <= radius; ++k) {
+        const __m256 pair = _mm256_add_ps(_mm256_loadu_ps(srow + x - k), _mm256_loadu_ps(srow + x + k));
+        acc = _mm256_fmadd_ps(pair, vwk[k], acc);
       }
       _mm256_storeu_ps(trow + x, acc);
     }
     for (; x < x_mid_end; ++x) {
-      float acc = 0.0f;
-      for (int k = -radius; k <= radius; ++k) acc += srow[x + k] * kernel[k + radius];
+      float acc = srow[x] * w_sym[0];
+      for (int k = 1; k <= radius; ++k) acc = std::fmaf(srow[x - k] + srow[x + k], w_sym[k], acc);
       trow[x] = acc;
     }
     for (int xr = x_mid_end; xr < w; ++xr) {
-      float acc = 0.0f;
-      for (int k = -radius; k <= radius; ++k) {
-        acc += srow[std::clamp(xr + k, 0, w - 1)] * kernel[k + radius];
+      float acc = srow[xr] * w_sym[0];
+      for (int k = 1; k <= radius; ++k) {
+        acc = std::fmaf(srow[std::clamp(xr - k, 0, w - 1)] + srow[std::clamp(xr + k, 0, w - 1)], w_sym[k], acc);
       }
       trow[xr] = acc;
     }
-  }
+  };
 
-  // Vertical pass (AVX2 across columns)
+  // Fused rolling vertical pass consuming freshly blurred ring rows directly from L2 cache
+  int next_h = 0;
+  const float* r_neg[17];
+  const float* r_pos[17];
   for (int y = 0; y < h; ++y) {
+    const int need_hi = std::min(y + radius, h - 1);
+    while (next_h <= need_hi) {
+      blur_h_row(next_h);
+      ++next_h;
+    }
+
+    const float* r0 = tmp.row(y & kRingMask);
+    for (int k = 1; k <= radius; ++k) {
+      r_neg[k] = tmp.row(std::max(y - k, 0) & kRingMask);
+      r_pos[k] = tmp.row(std::min(y + k, h - 1) & kRingMask);
+    }
+
     float* drow = dst + static_cast<size_t>(y) * dst_stride;
     int x = 0;
+    for (; x + 16 <= w; x += 16) {
+      __m256 a0 = _mm256_mul_ps(_mm256_load_ps(r0 + x), vw0);
+      __m256 a1 = _mm256_mul_ps(_mm256_load_ps(r0 + x + 8), vw0);
+      for (int k = 1; k <= radius; ++k) {
+        const __m256 p0 = _mm256_add_ps(_mm256_load_ps(r_neg[k] + x), _mm256_load_ps(r_pos[k] + x));
+        const __m256 p1 = _mm256_add_ps(_mm256_load_ps(r_neg[k] + x + 8), _mm256_load_ps(r_pos[k] + x + 8));
+        a0 = _mm256_fmadd_ps(p0, vwk[k], a0);
+        a1 = _mm256_fmadd_ps(p1, vwk[k], a1);
+      }
+      _mm256_store_ps(drow + x, a0);
+      _mm256_store_ps(drow + x + 8, a1);
+    }
     for (; x + 8 <= w; x += 8) {
-      __m256 acc = _mm256_setzero_ps();
-      for (int k = -radius; k <= radius; ++k) {
-        const int sy = std::clamp(y + k, 0, h - 1);
-        const float* trow = tmp.data() + static_cast<size_t>(sy) * ts;
-        acc = _mm256_fmadd_ps(_mm256_load_ps(trow + x), _mm256_set1_ps(kernel[k + radius]), acc);
+      __m256 acc = _mm256_mul_ps(_mm256_load_ps(r0 + x), vw0);
+      for (int k = 1; k <= radius; ++k) {
+        const __m256 pair = _mm256_add_ps(_mm256_load_ps(r_neg[k] + x), _mm256_load_ps(r_pos[k] + x));
+        acc = _mm256_fmadd_ps(pair, vwk[k], acc);
       }
       _mm256_store_ps(drow + x, acc);
     }
     for (; x < w; ++x) {
-      float acc = 0.0f;
-      for (int k = -radius; k <= radius; ++k) {
-        const int sy = std::clamp(y + k, 0, h - 1);
-        acc += tmp.row(sy)[x] * kernel[k + radius];
-      }
+      float acc = r0[x] * w_sym[0];
+      for (int k = 1; k <= radius; ++k) acc = std::fmaf(r_neg[k][x] + r_pos[k][x], w_sym[k], acc);
       drow[x] = acc;
     }
   }

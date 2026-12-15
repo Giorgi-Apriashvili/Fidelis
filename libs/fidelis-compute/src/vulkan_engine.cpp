@@ -89,18 +89,22 @@ inline VkDeviceSize align_up(VkDeviceSize v, VkDeviceSize a) noexcept {
 }
 
 GpuFrameMetrics reduce_tiles(const TileOutHost* tiles, size_t ntiles) {
-  double l1 = 0.0, l4 = 0.0, sv = 0.0, ev = 0.0, peak = 0.0, px = 0.0;
+  double l1 = 0.0, l4 = 0.0, sv = 0.0, ev = 0.0, peak = 0.0, px = 0.0, b3 = 0.0, bpk = 0.0;
   for (size_t i = 0; i < ntiles; ++i) {
     l1 += tiles[i].l1_sum; l4 += tiles[i].l4_sum;
     sv += tiles[i].src_var_y; ev += tiles[i].enc_var_y;
     peak = std::max(peak, static_cast<double>(tiles[i].tile_rms));
     px += tiles[i].valid_px;
+    b3 += tiles[i].pad0;
+    bpk = std::max(bpk, static_cast<double>(tiles[i].pad1));
   }
   GpuFrameMetrics out;
   out.xyb_l1_mean = px > 0.0 ? l1 / px : 0.0;
   out.xyb_l4_norm = px > 0.0 ? std::pow(l4 / px, 0.25) : 0.0;
   out.peak_tile_rms = peak;
   out.y_var_retention = sv > 1e-8 ? std::sqrt(ev / sv) : 1.0;
+  out.butter_norm3 = px > 0.0 ? std::cbrt(b3 / px) : 0.0;
+  out.butter_peak_local = bpk;
   return out;
 }
 
@@ -416,17 +420,29 @@ std::optional<GpuFrameMetrics> VulkanComputeEngine::evaluate_encode_against_resi
   return reduce_tiles(static_cast<const TileOutHost*>(impl_->stg_tiles.mapped), static_cast<size_t>(tx) * ty);
 }
 
-bool VulkanComputeEngine::dispatch_batch_async(
-    int num_pairs, int width, int height,
-    const std::function<void(int pair_idx, float* src_rgb_dst, float* enc_rgb_dst)>& packer) {
-  if (!is_available() || num_pairs <= 0 || !impl_->ensure_capacity(width, height, num_pairs)) return false;
-  auto* base_src = static_cast<uint8_t*>(impl_->stg_src_rgb.mapped);
-  auto* base_enc = static_cast<uint8_t*>(impl_->stg_enc_rgb.mapped);
-  for (int p = 0; p < num_pairs; ++p) {
-    packer(p, reinterpret_cast<float*>(base_src + p * impl_->img_stride),
-           reinterpret_cast<float*>(base_enc + p * impl_->img_stride));
-  }
+bool VulkanComputeEngine::begin_batch_staging(int num_pairs, int width, int height) {
+  if (!is_available() || num_pairs <= 0 || width <= 0 || height <= 0) return false;
+  if (impl_->pending_pairs > 0) (void)collect_batch_results();
+  return impl_->ensure_capacity(width, height, num_pairs);
+}
 
+float* VulkanComputeEngine::batch_src_staging_ptr(int pair_idx) noexcept {
+  if (!impl_ || !impl_->stg_src_rgb.mapped || pair_idx < 0 || pair_idx >= impl_->alloc_cap) return nullptr;
+  return reinterpret_cast<float*>(static_cast<uint8_t*>(impl_->stg_src_rgb.mapped) +
+                                  static_cast<VkDeviceSize>(pair_idx) * impl_->img_stride);
+}
+
+float* VulkanComputeEngine::batch_enc_staging_ptr(int pair_idx) noexcept {
+  if (!impl_ || !impl_->stg_enc_rgb.mapped || pair_idx < 0 || pair_idx >= impl_->alloc_cap) return nullptr;
+  return reinterpret_cast<float*>(static_cast<uint8_t*>(impl_->stg_enc_rgb.mapped) +
+                                  static_cast<VkDeviceSize>(pair_idx) * impl_->img_stride);
+}
+
+bool VulkanComputeEngine::submit_staged_batch_async(int num_pairs, int width, int height) {
+  if (!is_available() || num_pairs <= 0 || num_pairs > impl_->alloc_cap ||
+      width != impl_->alloc_w || height != impl_->alloc_h) {
+    return false;
+  }
   const uint32_t count = static_cast<uint32_t>(width * height);
   const uint32_t tx = static_cast<uint32_t>((width + 15) / 16);
   const uint32_t ty = static_cast<uint32_t>((height + 15) / 16);
@@ -474,6 +490,16 @@ bool VulkanComputeEngine::dispatch_batch_async(
   impl_->pending_pairs = num_pairs;
   impl_->pending_ntiles = static_cast<int>(tx * ty);
   return true;
+}
+
+bool VulkanComputeEngine::dispatch_batch_async(
+    int num_pairs, int width, int height,
+    const std::function<void(int pair_idx, float* src_rgb_dst, float* enc_rgb_dst)>& packer) {
+  if (!begin_batch_staging(num_pairs, width, height)) return false;
+  for (int p = 0; p < num_pairs; ++p) {
+    packer(p, batch_src_staging_ptr(p), batch_enc_staging_ptr(p));
+  }
+  return submit_staged_batch_async(num_pairs, width, height);
 }
 
 std::vector<GpuFrameMetrics> VulkanComputeEngine::collect_batch_results() {

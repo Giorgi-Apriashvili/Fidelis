@@ -22,14 +22,17 @@ layout(push_constant) uniform Push {
   uint tiles_x;
 } pc;
 
-shared float sh_l1[256];
-shared float sh_l4[256];
-shared float sh_sq[256];
-shared float sh_sy[256];
-shared float sh_ey[256];
+// 18x18 XYB apron (6 * 324 floats = 7.6 KB), reused as 6 of 10 reduction arrays (< 12 KB total shared mem)
+shared float ap_sx[324];
+shared float ap_sy[324];
+shared float ap_sb[324];
+shared float ap_ex[324];
+shared float ap_ey[324];
+shared float ap_eb[324];
 shared float sh_sy2[256];
 shared float sh_ey2[256];
-shared float sh_cnt[256];
+shared float sh_bd3[256];
+shared float sh_bd2[256];
 
 void main() {
   uint lx = gl_LocalInvocationID.x;
@@ -39,59 +42,130 @@ void main() {
   uint y = gl_WorkGroupID.y * 16u + ly;
   uint n = pc.width * pc.height;
 
-  if (x < pc.width && y < pc.height) {
-    uint idx = y * pc.width + x;
-    float dx = abs(src[idx] - enc[idx]);
-    float sy = src[n + idx];
-    float ey = enc[n + idx];
-    float dy = abs(sy - ey);
-    float db = abs(src[2u * n + idx] - enc[2u * n + idx]);
+  int gx0 = int(gl_WorkGroupID.x * 16u) - 1;
+  int gy0 = int(gl_WorkGroupID.y * 16u) - 1;
+  int max_x = int(pc.width) - 1;
+  int max_y = int(pc.height) - 1;
 
+  for (uint i = lid; i < 324u; i += 256u) {
+    uint ay = i / 18u;
+    uint ax = i - ay * 18u;
+    int ix = clamp(gx0 + int(ax), 0, max_x);
+    int iy = clamp(gy0 + int(ay), 0, max_y);
+    uint idx = uint(iy) * pc.width + uint(ix);
+    ap_sx[i] = src[idx];
+    ap_sy[i] = src[n + idx];
+    ap_sb[i] = src[2u * n + idx];
+    ap_ex[i] = enc[idx];
+    ap_ey[i] = enc[n + idx];
+    ap_eb[i] = enc[2u * n + idx];
+  }
+  barrier();
+
+  float v_l1 = 0.0, v_l4 = 0.0, v_sq = 0.0, v_sy = 0.0, v_ey = 0.0;
+  float v_sy2 = 0.0, v_ey2 = 0.0, v_cnt = 0.0, v_bd3 = 0.0, v_bd2 = 0.0;
+
+  if (x < pc.width && y < pc.height) {
+    uint r0 = ly * 18u + lx;
+    uint r1 = r0 + 18u;
+    uint r2 = r1 + 18u;
+    uint c = r1 + 1u;
+
+    float sx = ap_sx[c], sy = ap_sy[c], sb = ap_sb[c];
+    float ex = ap_ex[c], ey = ap_ey[c], eb = ap_eb[c];
+
+    float dx = abs(sx - ex);
+    float dy = abs(sy - ey);
+    float db = abs(sb - eb);
     float d = 0.16 * dx + 0.74 * dy + 0.10 * db;
     float d2 = d * d;
     float p = sqrt((dx * 8.0) * (dx * 8.0) + (dy * 20.0) * (dy * 20.0) + (db * 5.0) * (db * 5.0));
 
-    sh_l1[lid] = d;
-    sh_l4[lid] = d2 * d2;
-    sh_sq[lid] = p * p;
-    sh_sy[lid] = sy;
-    sh_ey[lid] = ey;
-    sh_sy2[lid] = sy * sy;
-    sh_ey2[lid] = ey * ey;
-    sh_cnt[lid] = 1.0;
-  } else {
-    sh_l1[lid] = 0.0; sh_l4[lid] = 0.0; sh_sq[lid] = 0.0;
-    sh_sy[lid] = 0.0; sh_ey[lid] = 0.0; sh_sy2[lid] = 0.0; sh_ey2[lid] = 0.0;
-    sh_cnt[lid] = 0.0;
+    // 3x3 [1,2,1; 2,4,2; 1,2,1]/16 LF blur + mutual HF masking Butteraugli error
+    float slx = (ap_sx[r0] + 2.0 * ap_sx[r0 + 1u] + ap_sx[r0 + 2u] +
+                 2.0 * ap_sx[r1] + 4.0 * sx + 2.0 * ap_sx[r1 + 2u] +
+                 ap_sx[r2] + 2.0 * ap_sx[r2 + 1u] + ap_sx[r2 + 2u]) * 0.0625;
+    float sly = (ap_sy[r0] + 2.0 * ap_sy[r0 + 1u] + ap_sy[r0 + 2u] +
+                 2.0 * ap_sy[r1] + 4.0 * sy + 2.0 * ap_sy[r1 + 2u] +
+                 ap_sy[r2] + 2.0 * ap_sy[r2 + 1u] + ap_sy[r2 + 2u]) * 0.0625;
+    float slb = (ap_sb[r0] + 2.0 * ap_sb[r0 + 1u] + ap_sb[r0 + 2u] +
+                 2.0 * ap_sb[r1] + 4.0 * sb + 2.0 * ap_sb[r1 + 2u] +
+                 ap_sb[r2] + 2.0 * ap_sb[r2 + 1u] + ap_sb[r2 + 2u]) * 0.0625;
+    float elx = (ap_ex[r0] + 2.0 * ap_ex[r0 + 1u] + ap_ex[r0 + 2u] +
+                 2.0 * ap_ex[r1] + 4.0 * ex + 2.0 * ap_ex[r1 + 2u] +
+                 ap_ex[r2] + 2.0 * ap_ex[r2 + 1u] + ap_ex[r2 + 2u]) * 0.0625;
+    float ely = (ap_ey[r0] + 2.0 * ap_ey[r0 + 1u] + ap_ey[r0 + 2u] +
+                 2.0 * ap_ey[r1] + 4.0 * ey + 2.0 * ap_ey[r1 + 2u] +
+                 ap_ey[r2] + 2.0 * ap_ey[r2 + 1u] + ap_ey[r2 + 2u]) * 0.0625;
+    float elb = (ap_eb[r0] + 2.0 * ap_eb[r0 + 1u] + ap_eb[r0 + 2u] +
+                 2.0 * ap_eb[r1] + 4.0 * eb + 2.0 * ap_eb[r1 + 2u] +
+                 ap_eb[r2] + 2.0 * ap_eb[r2 + 1u] + ap_eb[r2 + 2u]) * 0.0625;
+
+    float mb = min(abs(sy - sly), abs(ey - ely));
+    float mask_inv = 1.0 / (1.0 + 16.0 * mb);
+    float dlx = (slx - elx) * 10.5;
+    float dhx = ((sx - slx) - (ex - elx)) * 5.5 * mask_inv;
+    float dly = (sly - ely) * 24.0;
+    float dhy = ((sy - sly) - (ey - ely)) * 18.0 * mask_inv;
+    float dlb = (slb - elb) * 6.5;
+    float dhb = ((sb - slb) - (eb - elb)) * 2.5 * mask_inv;
+    float bsq = dlx * dlx + dhx * dhx + dly * dly + dhy * dhy + dlb * dlb + dhb * dhb;
+    float bd = sqrt(bsq);
+
+    v_l1 = d;
+    v_l4 = d2 * d2;
+    v_sq = p * p;
+    v_sy = sy;
+    v_ey = ey;
+    v_sy2 = sy * sy;
+    v_ey2 = ey * ey;
+    v_cnt = 1.0;
+    v_bd3 = bd * bsq;
+    v_bd2 = bsq;
   }
+  barrier();
+
+  // Reuse ap_*[0..255] as reduction buffers: sx->l1, sy->l4, sb->sq, ex->sy, ey->ey, eb->cnt
+  ap_sx[lid] = v_l1;
+  ap_sy[lid] = v_l4;
+  ap_sb[lid] = v_sq;
+  ap_ex[lid] = v_sy;
+  ap_ey[lid] = v_ey;
+  ap_eb[lid] = v_cnt;
+  sh_sy2[lid] = v_sy2;
+  sh_ey2[lid] = v_ey2;
+  sh_bd3[lid] = v_bd3;
+  sh_bd2[lid] = v_bd2;
   barrier();
 
   for (uint s = 128u; s > 0u; s >>= 1u) {
     if (lid < s) {
-      sh_l1[lid] += sh_l1[lid + s];
-      sh_l4[lid] += sh_l4[lid + s];
-      sh_sq[lid] += sh_sq[lid + s];
-      sh_sy[lid] += sh_sy[lid + s];
-      sh_ey[lid] += sh_ey[lid + s];
+      ap_sx[lid] += ap_sx[lid + s];
+      ap_sy[lid] += ap_sy[lid + s];
+      ap_sb[lid] += ap_sb[lid + s];
+      ap_ex[lid] += ap_ex[lid + s];
+      ap_ey[lid] += ap_ey[lid + s];
+      ap_eb[lid] += ap_eb[lid + s];
       sh_sy2[lid] += sh_sy2[lid + s];
       sh_ey2[lid] += sh_ey2[lid + s];
-      sh_cnt[lid] += sh_cnt[lid + s];
+      sh_bd3[lid] += sh_bd3[lid + s];
+      sh_bd2[lid] += sh_bd2[lid + s];
     }
     barrier();
   }
 
   if (lid == 0u) {
     uint tid = gl_WorkGroupID.y * pc.tiles_x + gl_WorkGroupID.x;
-    float c = max(sh_cnt[0], 1.0);
-    float ms = sh_sy[0] / c;
-    float me = sh_ey[0] / c;
-    tiles[tid].l1_sum = sh_l1[0];
-    tiles[tid].l4_sum = sh_l4[0];
-    tiles[tid].src_var_y = max(0.0, sh_sy2[0] / c - ms * ms);
-    tiles[tid].enc_var_y = max(0.0, sh_ey2[0] / c - me * me);
-    tiles[tid].tile_rms = sqrt(sh_sq[0] / c);
-    tiles[tid].valid_px = sh_cnt[0];
-    tiles[tid].pad0 = 0.0;
-    tiles[tid].pad1 = 0.0;
+    float cnt = max(ap_eb[0], 1.0);
+    float ms = ap_ex[0] / cnt;
+    float me = ap_ey[0] / cnt;
+    tiles[tid].l1_sum = ap_sx[0];
+    tiles[tid].l4_sum = ap_sy[0];
+    tiles[tid].src_var_y = max(0.0, sh_sy2[0] / cnt - ms * ms);
+    tiles[tid].enc_var_y = max(0.0, sh_ey2[0] / cnt - me * me);
+    tiles[tid].tile_rms = sqrt(ap_sb[0] / cnt);
+    tiles[tid].valid_px = ap_eb[0];
+    tiles[tid].pad0 = sh_bd3[0];
+    tiles[tid].pad1 = sqrt(sh_bd2[0] / cnt);
   }
 }

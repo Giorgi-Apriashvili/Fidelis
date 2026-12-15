@@ -93,8 +93,25 @@ FIDELIS_TEST(vulkan_batched_async_device_local_8_frames) {
   REQUIRE(res.size() == 8);
   REQUIRE_NEAR(res[0].xyb_l1_mean, 0.0, 1e-5);
   REQUIRE_NEAR(res[0].peak_tile_rms, 0.0, 1e-5);
+  REQUIRE_NEAR(res[0].butter_norm3, 0.0, 1e-5);
+  REQUIRE_NEAR(res[0].butter_peak_local, 0.0, 1e-5);
   for (size_t i = 1; i < 8; ++i) {
     REQUIRE(res[i].xyb_l1_mean > res[i - 1].xyb_l1_mean);
     REQUIRE(res[i].peak_tile_rms > res[i - 1].peak_tile_rms);
+    REQUIRE(res[i].butter_norm3 > res[i - 1].butter_norm3);
+    REQUIRE(res[i].butter_peak_local > res[i - 1].butter_peak_local);
   }
+
+  // Verify zero-copy parallel staging API produces identical metrics
+  REQUIRE(vk->begin_batch_staging(2, 160, 120));
+  VulkanComputeEngine::pack_linear_rgb(src, vk->batch_src_staging_ptr(0));
+  VulkanComputeEngine::pack_linear_rgb(src, vk->batch_enc_staging_ptr(0));
+  VulkanComputeEngine::pack_linear_rgb(src, vk->batch_src_staging_ptr(1));
+  VulkanComputeEngine::pack_linear_rgb(encs[5], vk->batch_enc_staging_ptr(1));
+  REQUIRE(vk->submit_staged_batch_async(2, 160, 120));
+  auto staged = vk->collect_batch_results();
+  REQUIRE(staged.size() == 2);
+  REQUIRE_NEAR(staged[0].butter_norm3, 0.0, 1e-5);
+  REQUIRE_NEAR(staged[1].butter_norm3, res[5].butter_norm3, 1e-5);
+  REQUIRE_NEAR(staged[1].butter_peak_local, res[5].butter_peak_local, 1e-5);
 }
