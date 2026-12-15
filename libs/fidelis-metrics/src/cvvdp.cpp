@@ -125,44 +125,39 @@ double eval_channel_pyramid(int ch_kind, float ppd, float fps_scale, CvvdpChanne
     const bool last_band = (b + 1 == kBands || w / 2 < 8 || h / 2 < 8);
     const float cpd = ppd / static_cast<float>(1 << (b + 1));
 
-    sc.band_s.allocate(w, h);
-    sc.band_e.allocate(w, h);
     if (!last_band) {
       downsample_2x_plane(sc.s_cur, sc.s_dn);
       downsample_2x_plane(sc.e_cur, sc.e_dn);
       downsample_2x_plane(sc.l_cur, sc.l_dn);
       upsample_2x_plane(sc.s_dn, w, h, sc.s_up);
       upsample_2x_plane(sc.e_dn, w, h, sc.e_up);
-      for (int y = 0; y < h; ++y) {
-        const float *s0 = sc.s_cur.row(y), *su = sc.s_up.row(y);
-        const float *e0 = sc.e_cur.row(y), *eu = sc.e_up.row(y);
-        float *bs = sc.band_s.row(y), *be = sc.band_e.row(y);
-        int x = 0;
-        for (; x + 8 <= w; x += 8) {
-          _mm256_store_ps(bs + x, _mm256_sub_ps(_mm256_load_ps(s0 + x), _mm256_load_ps(su + x)));
-          _mm256_store_ps(be + x, _mm256_sub_ps(_mm256_load_ps(e0 + x), _mm256_load_ps(eu + x)));
-        }
-        for (; x < w; ++x) { bs[x] = s0[x] - su[x]; be[x] = e0[x] - eu[x]; }
-      }
-    } else {
-      copy_plane_fast(sc.s_cur, sc.band_s);
-      copy_plane_fast(sc.e_cur, sc.band_e);
     }
 
+    sc.band_diff.allocate(w, h);
     sc.mask_raw.allocate(w, h);
     for (int y = 0; y < h; ++y) {
-      const float *bs = sc.band_s.row(y), *be = sc.band_e.row(y), *la = sc.l_cur.row(y);
-      float* mr = sc.mask_raw.row(y);
+      const float *s0 = sc.s_cur.row(y), *e0 = sc.e_cur.row(y), *la = sc.l_cur.row(y);
+      const float *su = last_band ? nullptr : sc.s_up.row(y);
+      const float *eu = last_band ? nullptr : sc.e_up.row(y);
+      float *bd = sc.band_diff.row(y), *mr = sc.mask_raw.row(y);
       int x = 0;
       for (; x + 8 <= w; x += 8) {
+        const __m256 vs = last_band ? _mm256_load_ps(s0 + x)
+                                    : _mm256_sub_ps(_mm256_load_ps(s0 + x), _mm256_load_ps(su + x));
+        const __m256 ve = last_band ? _mm256_load_ps(e0 + x)
+                                    : _mm256_sub_ps(_mm256_load_ps(e0 + x), _mm256_load_ps(eu + x));
         const __m256 lbg = _mm256_max_ps(_mm256_load_ps(la + x), vhalf);
-        const __m256 cs = _mm256_andnot_ps(vsign, _mm256_load_ps(bs + x));
-        const __m256 ce = _mm256_andnot_ps(vsign, _mm256_load_ps(be + x));
+        const __m256 cs = _mm256_andnot_ps(vsign, vs);
+        const __m256 ce = _mm256_andnot_ps(vsign, ve);
+        _mm256_store_ps(bd + x, _mm256_andnot_ps(vsign, _mm256_sub_ps(vs, ve)));
         _mm256_store_ps(mr + x, _mm256_div_ps(_mm256_min_ps(cs, ce), lbg));
       }
       for (; x < w; ++x) {
+        const float vs = last_band ? s0[x] : (s0[x] - su[x]);
+        const float ve = last_band ? e0[x] : (e0[x] - eu[x]);
         const float lbg = std::max(la[x], 0.5f);
-        mr[x] = std::min(std::fabs(bs[x]), std::fabs(be[x])) / lbg;
+        bd[x] = std::fabs(vs - ve);
+        mr[x] = std::min(std::fabs(vs), std::fabs(ve)) / lbg;
       }
     }
     sc.mask_blur.allocate(w, h);
@@ -187,13 +182,13 @@ double eval_channel_pyramid(int ch_kind, float ppd, float fps_scale, CvvdpChanne
     double lp_sum = 0.0;
     const double inv_n = 1.0 / (static_cast<double>(w) * h);
     for (int y = 0; y < h; ++y) {
-      const float *bs = sc.band_s.row(y), *be = sc.band_e.row(y);
+      const float *bd = sc.band_diff.row(y);
       const float *la = sc.l_cur.row(y), *mb = sc.mask_blur.row(y);
 
       __m256 r_lp = _mm256_setzero_ps();
       int x = 0;
       for (; x + 8 <= w; x += 8) {
-        const __m256 diff = _mm256_andnot_ps(vsign, _mm256_sub_ps(_mm256_load_ps(bs + x), _mm256_load_ps(be + x)));
+        const __m256 diff = _mm256_load_ps(bd + x);
         const __m256 lbg = _mm256_max_ps(_mm256_load_ps(la + x), vhalf);
         const __m256 sql = _mm256_sqrt_ps(lbg);
         const __m256 lum_ad = _mm256_div_ps(sql, _mm256_add_ps(sql, v135));
@@ -220,7 +215,7 @@ double eval_channel_pyramid(int ch_kind, float ppd, float fps_scale, CvvdpChanne
       lp_sum += hsum256_ps(r_lp);
 
       for (; x < w; ++x) {
-        const float diff = std::fabs(bs[x] - be[x]);
+        const float diff = bd[x];
         if (diff == 0.0f) continue;
         const float lbg = std::max(la[x], 0.5f);
         const float sql = std::sqrt(lbg);

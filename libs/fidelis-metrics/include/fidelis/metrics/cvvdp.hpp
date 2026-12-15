@@ -23,11 +23,10 @@ struct CvvdpFrameResult {
 };
 
 struct CvvdpChannelScratch {
-  PlaneF src_p, enc_p, lum_p;
   PlaneF s_cur, e_cur, l_cur;
   PlaneF s_dn, e_dn, l_dn;
   PlaneF s_up, e_up;
-  PlaneF band_s, band_e, mask_raw, mask_blur, tmp;
+  PlaneF band_diff, mask_raw, mask_blur, tmp;
 };
 
 class CvvdpTemporalState {

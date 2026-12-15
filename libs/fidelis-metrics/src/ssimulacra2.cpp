@@ -95,7 +95,8 @@ Ssimulacra2SourcePyramid precompute_ssimulacra2_source(const color::Image3F& src
 
 Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
                                        const color::Image3F& enc_linear_rgb,
-                                       Ssimulacra2Scratch& sc) {
+                                       Ssimulacra2Scratch& sc,
+                                       bool keep_scale0) {
   constexpr double kScaleW[kSsimu2Scales] = {0.22, 0.28, 0.22, 0.14, 0.09, 0.05};
   constexpr double kChanW[3] = {0.16, 0.74, 0.10};  // X, Y, B
   constexpr float kC2 = 0.0009f;
@@ -110,7 +111,7 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
 
   for (int s = 0; s < src_pyr.num_scales; ++s) {
     const auto& src_st = src_pyr.scales[s];
-    color::Image3F& enc_xyb = (s == 0) ? sc.scale0_xyb : sc.enc_xyb;
+    color::Image3F& enc_xyb = (s == 0 && keep_scale0) ? sc.scale0_xyb : sc.enc_xyb;
     color::linear_rgb_to_xyb(*active, enc_xyb);
     const int w = enc_xyb.width(), h = enc_xyb.height();
     const double inv_n = 1.0 / (static_cast<double>(w) * h);
@@ -118,7 +119,7 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
     scale_w_sum += sw;
 
     for (int c = 0; c < 3; ++c) {
-      PlaneF& mu2 = (s == 0) ? sc.scale0_mu[c] : sc.mu2;
+      PlaneF& mu2 = (s == 0 && keep_scale0) ? sc.scale0_mu[c] : sc.mu2;
       mu2.allocate(w, h);
       gaussian_blur_plane(enc_xyb.plane(c), w, h, enc_xyb.stride(), mu2.data(), mu2.stride(), sc.tmp, 1.5f);
       mul_planes(enc_xyb.plane(c), enc_xyb.plane(c), w, h, enc_xyb.stride(), enc_xyb.stride(), sc.sq2);
@@ -126,9 +127,8 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
       gaussian_blur_plane(sc.sq2.data(), w, h, sc.sq2.stride(), sc.sq2_blur.data(), sc.sq2_blur.stride(), sc.tmp, 1.5f);
       compute_var_and_sig(mu2, sc.sq2_blur, sc.var2, sc.sig2);
 
-      mul_planes(src_st.xyb.plane(c), enc_xyb.plane(c), w, h, src_st.xyb.stride(), enc_xyb.stride(), sc.prod12);
-      sc.blur12.allocate(w, h);
-      gaussian_blur_plane(sc.prod12.data(), w, h, sc.prod12.stride(), sc.blur12.data(), sc.blur12.stride(), sc.tmp, 1.5f);
+      mul_planes(src_st.xyb.plane(c), enc_xyb.plane(c), w, h, src_st.xyb.stride(), enc_xyb.stride(), sc.sq2);
+      gaussian_blur_plane(sc.sq2.data(), w, h, sc.sq2.stride(), sc.sq2_blur.data(), sc.sq2_blur.stride(), sc.tmp, 1.5f);
 
       double ssim_l1 = 0.0, ssim_l4 = 0.0;
       double ring_l1 = 0.0, ring_l4 = 0.0;
@@ -141,7 +141,7 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
         const float* v2 = sc.var2.row(y);
         const float* sg1 = src_st.sig[c].row(y);
         const float* sg2 = sc.sig2.row(y);
-        const float* b12 = sc.blur12.row(y);
+        const float* b12 = sc.sq2_blur.row(y);
 
         __m256 rs1 = vzero, rs4 = vzero, rr1 = vzero, rr4 = vzero, rm1 = vzero, rm4 = vzero;
         int x = 0;
