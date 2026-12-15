@@ -109,17 +109,39 @@ void gaussian_blur_plane(const float* src, int w, int h, size_t src_stride,
       trow[x] = acc;
     }
     int x = x_mid_start;
-    for (; x + 16 <= x_mid_end; x += 16) {
-      __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(srow + x), vw0);
-      __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(srow + x + 8), vw0);
-      for (int k = 1; k <= radius; ++k) {
-        const __m256 p0 = _mm256_add_ps(_mm256_loadu_ps(srow + x - k), _mm256_loadu_ps(srow + x + k));
-        const __m256 p1 = _mm256_add_ps(_mm256_loadu_ps(srow + x + 8 - k), _mm256_loadu_ps(srow + x + 8 + k));
-        a0 = _mm256_fmadd_ps(p0, vwk[k], a0);
-        a1 = _mm256_fmadd_ps(p1, vwk[k], a1);
+    if (radius == 5) {
+      const __m256 w1 = vwk[1], w2 = vwk[2], w3 = vwk[3], w4 = vwk[4], w5 = vwk[5];
+      for (; x + 16 <= x_mid_end; x += 16) {
+        const float* p = srow + x;
+        const float* q = p + 8;
+        __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(p), vw0);
+        __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(q), vw0);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(p - 1), _mm256_loadu_ps(p + 1)), w1, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(q - 1), _mm256_loadu_ps(q + 1)), w1, a1);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(p - 2), _mm256_loadu_ps(p + 2)), w2, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(q - 2), _mm256_loadu_ps(q + 2)), w2, a1);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(p - 3), _mm256_loadu_ps(p + 3)), w3, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(q - 3), _mm256_loadu_ps(q + 3)), w3, a1);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(p - 4), _mm256_loadu_ps(p + 4)), w4, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(q - 4), _mm256_loadu_ps(q + 4)), w4, a1);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(p - 5), _mm256_loadu_ps(p + 5)), w5, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_loadu_ps(q - 5), _mm256_loadu_ps(q + 5)), w5, a1);
+        _mm256_storeu_ps(trow + x, a0);
+        _mm256_storeu_ps(trow + x + 8, a1);
       }
-      _mm256_storeu_ps(trow + x, a0);
-      _mm256_storeu_ps(trow + x + 8, a1);
+    } else {
+      for (; x + 16 <= x_mid_end; x += 16) {
+        __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(srow + x), vw0);
+        __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(srow + x + 8), vw0);
+        for (int k = 1; k <= radius; ++k) {
+          const __m256 p0 = _mm256_add_ps(_mm256_loadu_ps(srow + x - k), _mm256_loadu_ps(srow + x + k));
+          const __m256 p1 = _mm256_add_ps(_mm256_loadu_ps(srow + x + 8 - k), _mm256_loadu_ps(srow + x + 8 + k));
+          a0 = _mm256_fmadd_ps(p0, vwk[k], a0);
+          a1 = _mm256_fmadd_ps(p1, vwk[k], a1);
+        }
+        _mm256_storeu_ps(trow + x, a0);
+        _mm256_storeu_ps(trow + x + 8, a1);
+      }
     }
     for (; x + 8 <= x_mid_end; x += 8) {
       __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(srow + x), vw0);
@@ -162,17 +184,40 @@ void gaussian_blur_plane(const float* src, int w, int h, size_t src_stride,
 
     float* drow = dst + static_cast<size_t>(y) * dst_stride;
     int x = 0;
-    for (; x + 16 <= w; x += 16) {
-      __m256 a0 = _mm256_mul_ps(_mm256_load_ps(r0 + x), vw0);
-      __m256 a1 = _mm256_mul_ps(_mm256_load_ps(r0 + x + 8), vw0);
-      for (int k = 1; k <= radius; ++k) {
-        const __m256 p0 = _mm256_add_ps(_mm256_load_ps(r_neg[k] + x), _mm256_load_ps(r_pos[k] + x));
-        const __m256 p1 = _mm256_add_ps(_mm256_load_ps(r_neg[k] + x + 8), _mm256_load_ps(r_pos[k] + x + 8));
-        a0 = _mm256_fmadd_ps(p0, vwk[k], a0);
-        a1 = _mm256_fmadd_ps(p1, vwk[k], a1);
+    if (radius == 5) {
+      const __m256 w1 = vwk[1], w2 = vwk[2], w3 = vwk[3], w4 = vwk[4], w5 = vwk[5];
+      const float *rn1 = r_neg[1], *rp1 = r_pos[1], *rn2 = r_neg[2], *rp2 = r_pos[2];
+      const float *rn3 = r_neg[3], *rp3 = r_pos[3], *rn4 = r_neg[4], *rp4 = r_pos[4];
+      const float *rn5 = r_neg[5], *rp5 = r_pos[5];
+      for (; x + 16 <= w; x += 16) {
+        __m256 a0 = _mm256_mul_ps(_mm256_load_ps(r0 + x), vw0);
+        __m256 a1 = _mm256_mul_ps(_mm256_load_ps(r0 + x + 8), vw0);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn1 + x), _mm256_load_ps(rp1 + x)), w1, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn1 + x + 8), _mm256_load_ps(rp1 + x + 8)), w1, a1);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn2 + x), _mm256_load_ps(rp2 + x)), w2, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn2 + x + 8), _mm256_load_ps(rp2 + x + 8)), w2, a1);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn3 + x), _mm256_load_ps(rp3 + x)), w3, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn3 + x + 8), _mm256_load_ps(rp3 + x + 8)), w3, a1);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn4 + x), _mm256_load_ps(rp4 + x)), w4, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn4 + x + 8), _mm256_load_ps(rp4 + x + 8)), w4, a1);
+        a0 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn5 + x), _mm256_load_ps(rp5 + x)), w5, a0);
+        a1 = _mm256_fmadd_ps(_mm256_add_ps(_mm256_load_ps(rn5 + x + 8), _mm256_load_ps(rp5 + x + 8)), w5, a1);
+        _mm256_store_ps(drow + x, a0);
+        _mm256_store_ps(drow + x + 8, a1);
       }
-      _mm256_store_ps(drow + x, a0);
-      _mm256_store_ps(drow + x + 8, a1);
+    } else {
+      for (; x + 16 <= w; x += 16) {
+        __m256 a0 = _mm256_mul_ps(_mm256_load_ps(r0 + x), vw0);
+        __m256 a1 = _mm256_mul_ps(_mm256_load_ps(r0 + x + 8), vw0);
+        for (int k = 1; k <= radius; ++k) {
+          const __m256 p0 = _mm256_add_ps(_mm256_load_ps(r_neg[k] + x), _mm256_load_ps(r_pos[k] + x));
+          const __m256 p1 = _mm256_add_ps(_mm256_load_ps(r_neg[k] + x + 8), _mm256_load_ps(r_pos[k] + x + 8));
+          a0 = _mm256_fmadd_ps(p0, vwk[k], a0);
+          a1 = _mm256_fmadd_ps(p1, vwk[k], a1);
+        }
+        _mm256_store_ps(drow + x, a0);
+        _mm256_store_ps(drow + x + 8, a1);
+      }
     }
     for (; x + 8 <= w; x += 8) {
       __m256 acc = _mm256_mul_ps(_mm256_load_ps(r0 + x), vw0);

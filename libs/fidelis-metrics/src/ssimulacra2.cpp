@@ -47,6 +47,11 @@ void compute_var_and_sig(const PlaneF& mu, const PlaneF& sq_blur, PlaneF& var, P
   }
 }
 
+inline __m256 fast_rcp_ps(__m256 d) noexcept {
+  const __m256 r = _mm256_rcp_ps(d);
+  return _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
+}
+
 inline double hsum256_ps(__m256 v) noexcept {
   const __m128 lo = _mm256_castps256_ps128(v);
   const __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -103,7 +108,7 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
   constexpr float kEdgeEps = 0.03f;
 
   const __m256 vc2 = _mm256_set1_ps(kC2), veps = _mm256_set1_ps(kEdgeEps);
-  const __m256 vzero = _mm256_setzero_ps(), vone = _mm256_set1_ps(1.0f);
+  const __m256 vzero = _mm256_setzero_ps();
   const __m256 vtwo = _mm256_set1_ps(2.0f), vhalf = _mm256_set1_ps(0.5f);
 
   double total_ssim = 0.0, total_ring = 0.0, total_smooth = 0.0, scale_w_sum = 0.0;
@@ -156,10 +161,12 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
           const __m256 s12 = _mm256_min_ps(_mm256_max_ps(_mm256_fnmadd_ps(vm1, vm2, vb12), cs_lo),
                                            _mm256_mul_ps(vhalf, vsum));
           const __m256 m_den = _mm256_fmadd_ps(vm1, vm1, _mm256_fmadd_ps(vm2, vm2, vc2));
-          const __m256 sl = _mm256_sub_ps(vone, _mm256_div_ps(_mm256_mul_ps(dm, dm), m_den));
-          const __m256 sc_v = _mm256_div_ps(_mm256_fmadd_ps(vtwo, s12, vc2), _mm256_add_ps(vsum, vc2));
-          const __m256 ds = _mm256_min_ps(_mm256_max_ps(_mm256_fnmadd_ps(sl, sc_v, vone), vzero), vtwo);
-          const __m256 inv_den = _mm256_div_ps(vone, _mm256_add_ps(vg1, veps));
+          // Exact zero-preserving SSIM loss: 1 - (1 - a)(1 - b) = a + b - a*b (zero vdivps!)
+          const __m256 a = _mm256_mul_ps(_mm256_mul_ps(dm, dm), fast_rcp_ps(m_den));
+          const __m256 b = _mm256_mul_ps(_mm256_fnmadd_ps(vtwo, s12, vsum),
+                                         fast_rcp_ps(_mm256_add_ps(vsum, vc2)));
+          const __m256 ds = _mm256_min_ps(_mm256_max_ps(_mm256_fnmadd_ps(a, b, _mm256_add_ps(a, b)), vzero), vtwo);
+          const __m256 inv_den = fast_rcp_ps(_mm256_add_ps(vg1, veps));
           const __m256 dr = _mm256_mul_ps(_mm256_max_ps(vzero, _mm256_sub_ps(vg2, vg1)), inv_den);
           const __m256 dsm = _mm256_mul_ps(_mm256_max_ps(vzero, _mm256_sub_ps(vg1, vg2)), inv_den);
 

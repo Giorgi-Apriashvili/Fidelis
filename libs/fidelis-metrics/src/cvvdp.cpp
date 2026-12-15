@@ -53,6 +53,20 @@ inline __m256 eval_mask_denom_ps(const float* lut, __m256 m_energy) noexcept {
   return _mm256_fmadd_ps(extra, _mm256_set1_ps(1.96f), base);
 }
 
+inline __m256 fast_rcp_ps(__m256 d) noexcept {
+  const __m256 r = _mm256_rcp_ps(d);
+  return _mm256_mul_ps(r, _mm256_fnmadd_ps(d, r, _mm256_set1_ps(2.0f)));
+}
+
+inline __m256 fast_sqrt_pos_ps(__m256 x) noexcept {
+  const __m256 mask = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_GT_OQ);
+  const __m256 r0 = _mm256_rsqrt_ps(x);
+  const __m256 r1 = _mm256_mul_ps(
+      r0, _mm256_mul_ps(_mm256_set1_ps(0.5f),
+                        _mm256_fnmadd_ps(_mm256_mul_ps(x, r0), r0, _mm256_set1_ps(3.0f))));
+  return _mm256_and_ps(_mm256_mul_ps(x, r1), mask);
+}
+
 inline double hsum256_ps(__m256 v) noexcept {
   const __m128 lo = _mm256_castps256_ps128(v);
   const __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -150,7 +164,7 @@ double eval_channel_pyramid(int ch_kind, float ppd, float fps_scale, CvvdpChanne
         const __m256 cs = _mm256_andnot_ps(vsign, vs);
         const __m256 ce = _mm256_andnot_ps(vsign, ve);
         _mm256_store_ps(bd + x, _mm256_andnot_ps(vsign, _mm256_sub_ps(vs, ve)));
-        _mm256_store_ps(mr + x, _mm256_div_ps(_mm256_min_ps(cs, ce), lbg));
+        _mm256_store_ps(mr + x, _mm256_mul_ps(_mm256_min_ps(cs, ce), fast_rcp_ps(lbg)));
       }
       for (; x < w; ++x) {
         const float vs = last_band ? s0[x] : (s0[x] - su[x]);
@@ -189,9 +203,11 @@ double eval_channel_pyramid(int ch_kind, float ppd, float fps_scale, CvvdpChanne
       int x = 0;
       for (; x + 8 <= w; x += 8) {
         const __m256 diff = _mm256_load_ps(bd + x);
+        if (_mm256_testz_si256(_mm256_castps_si256(diff), _mm256_castps_si256(diff))) continue;
         const __m256 lbg = _mm256_max_ps(_mm256_load_ps(la + x), vhalf);
-        const __m256 sql = _mm256_sqrt_ps(lbg);
-        const __m256 lum_ad = _mm256_div_ps(sql, _mm256_add_ps(sql, v135));
+        const __m256 inv_lbg = fast_rcp_ps(lbg);
+        const __m256 sql = fast_sqrt_pos_ps(lbg);
+        const __m256 lum_ad = _mm256_mul_ps(sql, fast_rcp_ps(_mm256_add_ps(sql, v135)));
         __m256 csf;
         if (ch_kind == 0) {
           const __m256 pos = _mm256_mul_ps(lum_ad, v256);
@@ -203,13 +219,13 @@ double eval_channel_pyramid(int ch_kind, float ppd, float fps_scale, CvvdpChanne
         } else {
           csf = _mm256_mul_ps(vgain, lum_ad);
         }
-        const __m256 c_diff = _mm256_div_ps(diff, lbg);
+        const __m256 c_diff = _mm256_mul_ps(diff, inv_lbg);
         const __m256 m_en = _mm256_mul_ps(_mm256_load_ps(mb + x), csf);
         const __m256 mask_den = eval_mask_denom_ps(mask_lut, m_en);
-        const __m256 vis = _mm256_div_ps(_mm256_mul_ps(c_diff, csf), mask_den);
-        // Exact vis^3.5 = (vis * vis) * (vis * sqrt(vis)) — zero std::pow!
+        const __m256 vis = _mm256_mul_ps(_mm256_mul_ps(c_diff, csf), fast_rcp_ps(mask_den));
+        // Exact vis^3.5 = (vis * vis) * (vis * sqrt(vis)) — zero std::pow & zero vdivps/vsqrtps!
         const __m256 v2 = _mm256_mul_ps(vis, vis);
-        const __m256 v35 = _mm256_mul_ps(v2, _mm256_mul_ps(vis, _mm256_sqrt_ps(vis)));
+        const __m256 v35 = _mm256_mul_ps(v2, _mm256_mul_ps(vis, fast_sqrt_pos_ps(vis)));
         r_lp = _mm256_add_ps(r_lp, v35);
       }
       lp_sum += hsum256_ps(r_lp);
