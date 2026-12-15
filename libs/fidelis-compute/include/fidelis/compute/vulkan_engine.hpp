@@ -2,9 +2,11 @@
 
 #include "fidelis/color/color_pipeline.hpp"
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace fidelis::compute {
 
@@ -30,6 +32,13 @@ class VulkanComputeEngine {
   [[nodiscard]] bool upload_source_linear_rgb(const color::Image3F& src_rgb);
   [[nodiscard]] std::optional<GpuFrameMetrics> evaluate_encode_against_resident_source(
       const color::Image3F& enc_rgb);
+
+  // Batched async DEVICE_LOCAL GPU dispatch overlapped with CPU worker threads.
+  static void pack_linear_rgb(const color::Image3F& img, float* dst) noexcept;
+  [[nodiscard]] bool dispatch_batch_async(
+      int num_pairs, int width, int height,
+      const std::function<void(int pair_idx, float* src_rgb_dst, float* enc_rgb_dst)>& packer);
+  [[nodiscard]] std::vector<GpuFrameMetrics> collect_batch_results();
 
  private:
   struct Impl;

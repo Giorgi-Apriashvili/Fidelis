@@ -51,29 +51,62 @@ uint32_t find_mem_type(VkPhysicalDevice phys, uint32_t type_bits, VkMemoryProper
   return UINT32_MAX;
 }
 
-bool create_host_buffer(VkPhysicalDevice phys, VkDevice dev, VkDeviceSize bytes, GpuBuffer& out) {
+bool create_buffer(VkPhysicalDevice phys, VkDevice dev, VkDeviceSize bytes,
+                   VkBufferUsageFlags usage, bool device_local, GpuBuffer& out) {
   out.destroy(dev);
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   bi.size = std::max<VkDeviceSize>(bytes, 256);
-  bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  bi.usage = usage;
   bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   if (vkCreateBuffer(dev, &bi, nullptr, &out.buf) != VK_SUCCESS) return false;
   VkMemoryRequirements mr{};
   vkGetBufferMemoryRequirements(dev, out.buf, &mr);
-  uint32_t mt = find_mem_type(phys, mr.memoryTypeBits,
-                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+  uint32_t mt = UINT32_MAX;
+  if (device_local) {
+    mt = find_mem_type(phys, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  }
+  if (mt == UINT32_MAX) {
+    mt = find_mem_type(phys, mr.memoryTypeBits,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  }
   if (mt == UINT32_MAX) return false;
+
   VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   ai.allocationSize = mr.size;
   ai.memoryTypeIndex = mt;
   if (vkAllocateMemory(dev, &ai, nullptr, &out.mem) != VK_SUCCESS) return false;
   if (vkBindBufferMemory(dev, out.buf, out.mem, 0) != VK_SUCCESS) return false;
-  if (vkMapMemory(dev, out.mem, 0, bi.size, 0, &out.mapped) != VK_SUCCESS) return false;
+  if (!device_local) {
+    if (vkMapMemory(dev, out.mem, 0, bi.size, 0, &out.mapped) != VK_SUCCESS) return false;
+  }
   out.size = bi.size;
   return true;
 }
 
-void pack_image3f(const color::Image3F& img, float* dst) {
+inline VkDeviceSize align_up(VkDeviceSize v, VkDeviceSize a) noexcept {
+  return (v + a - 1) & ~(a - 1);
+}
+
+GpuFrameMetrics reduce_tiles(const TileOutHost* tiles, size_t ntiles) {
+  double l1 = 0.0, l4 = 0.0, sv = 0.0, ev = 0.0, peak = 0.0, px = 0.0;
+  for (size_t i = 0; i < ntiles; ++i) {
+    l1 += tiles[i].l1_sum; l4 += tiles[i].l4_sum;
+    sv += tiles[i].src_var_y; ev += tiles[i].enc_var_y;
+    peak = std::max(peak, static_cast<double>(tiles[i].tile_rms));
+    px += tiles[i].valid_px;
+  }
+  GpuFrameMetrics out;
+  out.xyb_l1_mean = px > 0.0 ? l1 / px : 0.0;
+  out.xyb_l4_norm = px > 0.0 ? std::pow(l4 / px, 0.25) : 0.0;
+  out.peak_tile_rms = peak;
+  out.y_var_retention = sv > 1e-8 ? std::sqrt(ev / sv) : 1.0;
+  return out;
+}
+
+}  // namespace
+
+void VulkanComputeEngine::pack_linear_rgb(const color::Image3F& img, float* dst) noexcept {
   const size_t n = static_cast<size_t>(img.width()) * img.height();
   for (int c = 0; c < 3; ++c) {
     float* plane_dst = dst + c * n;
@@ -84,25 +117,13 @@ void pack_image3f(const color::Image3F& img, float* dst) {
   }
 }
 
-void unpack_image3f(const float* src, color::Image3F& img) {
-  const size_t n = static_cast<size_t>(img.width()) * img.height();
-  for (int c = 0; c < 3; ++c) {
-    const float* plane_src = src + c * n;
-    for (int y = 0; y < img.height(); ++y) {
-      std::memcpy(img.row(c, y), plane_src + static_cast<size_t>(y) * img.width(),
-                  static_cast<size_t>(img.width()) * sizeof(float));
-    }
-  }
-}
-
-}  // namespace
-
 struct VulkanComputeEngine::Impl {
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice phys = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
   VkQueue queue = VK_NULL_HANDLE;
   uint32_t q_family = 0;
+  VkDeviceSize min_align = 256;
   std::string dev_name;
 
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
@@ -112,7 +133,6 @@ struct VulkanComputeEngine::Impl {
   VkDescriptorSetLayout dsl_xyb = VK_NULL_HANDLE;
   VkPipelineLayout pl_xyb = VK_NULL_HANDLE;
   VkPipeline pipe_xyb = VK_NULL_HANDLE;
-
   VkDescriptorSetLayout dsl_tile = VK_NULL_HANDLE;
   VkPipelineLayout pl_tile = VK_NULL_HANDLE;
   VkPipeline pipe_tile = VK_NULL_HANDLE;
@@ -122,17 +142,22 @@ struct VulkanComputeEngine::Impl {
   VkDescriptorSet ds_xyb_enc = VK_NULL_HANDLE;
   VkDescriptorSet ds_tile = VK_NULL_HANDLE;
 
-  GpuBuffer rgb_stage, src_xyb, enc_xyb, tile_out;
-  int alloc_w = 0, alloc_h = 0;
+  // Staging (HOST_VISIBLE) + Compute (DEVICE_LOCAL VRAM) batched rings
+  GpuBuffer stg_src_rgb, stg_enc_rgb, stg_xyb_read, stg_tiles;
+  GpuBuffer dev_src_rgb, dev_enc_rgb, dev_src_xyb, dev_enc_xyb, dev_tiles;
+
+  int alloc_w = 0, alloc_h = 0, alloc_cap = 0;
+  VkDeviceSize img_stride = 0, tile_stride = 0;
   int res_w = 0, res_h = 0;
+  int pending_pairs = 0, pending_ntiles = 0;
 
   ~Impl() {
     if (device) {
       vkDeviceWaitIdle(device);
-      rgb_stage.destroy(device);
-      src_xyb.destroy(device);
-      enc_xyb.destroy(device);
-      tile_out.destroy(device);
+      stg_src_rgb.destroy(device); stg_enc_rgb.destroy(device);
+      stg_xyb_read.destroy(device); stg_tiles.destroy(device);
+      dev_src_rgb.destroy(device); dev_enc_rgb.destroy(device);
+      dev_src_xyb.destroy(device); dev_enc_xyb.destroy(device); dev_tiles.destroy(device);
       if (dpool) vkDestroyDescriptorPool(device, dpool, nullptr);
       if (pipe_xyb) vkDestroyPipeline(device, pipe_xyb, nullptr);
       if (pl_xyb) vkDestroyPipelineLayout(device, pl_xyb, nullptr);
@@ -147,46 +172,65 @@ struct VulkanComputeEngine::Impl {
     if (instance) vkDestroyInstance(instance, nullptr);
   }
 
-  bool ensure_buffers(int w, int h) {
-    if (w == alloc_w && h == alloc_h && rgb_stage.buf != VK_NULL_HANDLE) return true;
-    const VkDeviceSize img_bytes = static_cast<VkDeviceSize>(w) * h * 3 * sizeof(float);
+  bool ensure_capacity(int w, int h, int cap) {
+    if (w == alloc_w && h == alloc_h && cap <= alloc_cap && dev_src_rgb.buf != VK_NULL_HANDLE) {
+      return true;
+    }
+    const int new_cap = std::max(cap, alloc_cap);
+    const VkDeviceSize raw_img = static_cast<VkDeviceSize>(w) * h * 3 * sizeof(float);
     const uint32_t tx = (w + 15) / 16, ty = (h + 15) / 16;
-    const VkDeviceSize tile_bytes = static_cast<VkDeviceSize>(tx) * ty * sizeof(TileOutHost);
-    if (!create_host_buffer(phys, device, img_bytes, rgb_stage) ||
-        !create_host_buffer(phys, device, img_bytes, src_xyb) ||
-        !create_host_buffer(phys, device, img_bytes, enc_xyb) ||
-        !create_host_buffer(phys, device, tile_bytes, tile_out)) {
+    const VkDeviceSize raw_tile = static_cast<VkDeviceSize>(tx) * ty * sizeof(TileOutHost);
+    img_stride = align_up(raw_img, min_align);
+    tile_stride = align_up(raw_tile, min_align);
+    const VkDeviceSize tot_img = img_stride * new_cap;
+    const VkDeviceSize tot_tile = tile_stride * new_cap;
+
+    const VkBufferUsageFlags stg_u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const VkBufferUsageFlags dev_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (!create_buffer(phys, device, tot_img, stg_u, false, stg_src_rgb) ||
+        !create_buffer(phys, device, tot_img, stg_u, false, stg_enc_rgb) ||
+        !create_buffer(phys, device, img_stride, stg_u, false, stg_xyb_read) ||
+        !create_buffer(phys, device, tot_tile, stg_u, false, stg_tiles) ||
+        !create_buffer(phys, device, tot_img, dev_u, true, dev_src_rgb) ||
+        !create_buffer(phys, device, tot_img, dev_u, true, dev_enc_rgb) ||
+        !create_buffer(phys, device, tot_img, dev_u, true, dev_src_xyb) ||
+        !create_buffer(phys, device, tot_img, dev_u, true, dev_enc_xyb) ||
+        !create_buffer(phys, device, tot_tile, dev_u, true, dev_tiles)) {
       return false;
     }
+
     auto bind2 = [&](VkDescriptorSet ds, const GpuBuffer& b0, const GpuBuffer& b1) {
-      VkDescriptorBufferInfo info[2] = {{b0.buf, 0, b0.size}, {b1.buf, 0, b1.size}};
+      VkDescriptorBufferInfo info[2] = {{b0.buf, 0, img_stride}, {b1.buf, 0, img_stride}};
       VkWriteDescriptorSet wr[2]{};
       for (int i = 0; i < 2; ++i) {
         wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, static_cast<uint32_t>(i),
-                 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &info[i], nullptr};
+                 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, nullptr, &info[i], nullptr};
       }
       vkUpdateDescriptorSets(device, 2, wr, 0, nullptr);
     };
-    bind2(ds_xyb_src, rgb_stage, src_xyb);
-    bind2(ds_xyb_enc, rgb_stage, enc_xyb);
+    bind2(ds_xyb_src, dev_src_rgb, dev_src_xyb);
+    bind2(ds_xyb_enc, dev_enc_rgb, dev_enc_xyb);
+
     VkDescriptorBufferInfo tinfo[3] = {
-        {src_xyb.buf, 0, src_xyb.size}, {enc_xyb.buf, 0, enc_xyb.size}, {tile_out.buf, 0, tile_out.size}};
+        {dev_src_xyb.buf, 0, img_stride}, {dev_enc_xyb.buf, 0, img_stride}, {dev_tiles.buf, 0, tile_stride}};
     VkWriteDescriptorSet twr[3]{};
     for (int i = 0; i < 3; ++i) {
       twr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_tile, static_cast<uint32_t>(i),
-                0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &tinfo[i], nullptr};
+                0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, nullptr, &tinfo[i], nullptr};
     }
     vkUpdateDescriptorSets(device, 3, twr, 0, nullptr);
-    alloc_w = w; alloc_h = h;
+    alloc_w = w; alloc_h = h; alloc_cap = new_cap;
     return true;
   }
 
-  bool submit_and_wait() {
+  bool submit(bool wait_now) {
     vkResetFences(device, 1, &fence);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
     if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
+    if (!wait_now) return true;
     return vkWaitForFences(device, 1, &fence, VK_TRUE, 5'000'000'000ULL) == VK_SUCCESS;
   }
 };
@@ -199,8 +243,7 @@ std::string VulkanComputeEngine::device_name() const { return impl_ ? impl_->dev
 std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
   auto im = std::make_unique<Impl>();
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-  app.pApplicationName = "Fidelis";
-  app.apiVersion = VK_API_VERSION_1_3;
+  app.pApplicationName = "Fidelis"; app.apiVersion = VK_API_VERSION_1_3;
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   ici.pApplicationInfo = &app;
   if (vkCreateInstance(&ici, nullptr, &im->instance) != VK_SUCCESS) return nullptr;
@@ -223,10 +266,9 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
       if (qps[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) {
         int sc = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 100 : 10;
         if (sc > best_score) {
-          best_score = sc;
-          im->phys = pd;
-          im->q_family = qi;
+          best_score = sc; im->phys = pd; im->q_family = qi;
           im->dev_name = props.deviceName;
+          im->min_align = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 256);
         }
         break;
       }
@@ -236,12 +278,9 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
 
   float prio = 1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-  qci.queueFamilyIndex = im->q_family;
-  qci.queueCount = 1;
-  qci.pQueuePriorities = &prio;
+  qci.queueFamilyIndex = im->q_family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-  dci.queueCreateInfoCount = 1;
-  dci.pQueueCreateInfos = &qci;
+  dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
   if (vkCreateDevice(im->phys, &dci, nullptr, &im->device) != VK_SUCCESS) return nullptr;
   vkGetDeviceQueue(im->device, im->q_family, 0, &im->queue);
 
@@ -250,9 +289,7 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
   cpci.queueFamilyIndex = im->q_family;
   if (vkCreateCommandPool(im->device, &cpci, nullptr, &im->cmd_pool) != VK_SUCCESS) return nullptr;
   VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-  cbai.commandPool = im->cmd_pool;
-  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cbai.commandBufferCount = 1;
+  cbai.commandPool = im->cmd_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
   if (vkAllocateCommandBuffers(im->device, &cbai, &im->cmd) != VK_SUCCESS) return nullptr;
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   if (vkCreateFence(im->device, &fci, nullptr, &im->fence) != VK_SUCCESS) return nullptr;
@@ -261,11 +298,10 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
                        VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe) -> bool {
     std::vector<VkDescriptorSetLayoutBinding> b(nbuf);
     for (uint32_t i = 0; i < nbuf; ++i) {
-      b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+      b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
     VkDescriptorSetLayoutCreateInfo dlci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dlci.bindingCount = nbuf;
-    dlci.pBindings = b.data();
+    dlci.bindingCount = nbuf; dlci.pBindings = b.data();
     if (vkCreateDescriptorSetLayout(im->device, &dlci, nullptr, &dsl) != VK_SUCCESS) return false;
     VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -290,7 +326,7 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
     return nullptr;
   }
 
-  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12};
+  VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 12};
   VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   dpci.maxSets = 4; dpci.poolSizeCount = 1; dpci.pPoolSizes = &ps;
   if (vkCreateDescriptorPool(im->device, &dpci, nullptr, &im->dpool) != VK_SUCCESS) return nullptr;
@@ -300,81 +336,158 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
   dsai.descriptorPool = im->dpool; dsai.descriptorSetCount = 3; dsai.pSetLayouts = layouts;
   if (vkAllocateDescriptorSets(im->device, &dsai, sets) != VK_SUCCESS) return nullptr;
   im->ds_xyb_src = sets[0]; im->ds_xyb_enc = sets[1]; im->ds_tile = sets[2];
-
   return std::unique_ptr<VulkanComputeEngine>(new VulkanComputeEngine(std::move(im)));
 }
 
 bool VulkanComputeEngine::upload_source_linear_rgb(const color::Image3F& src_rgb) {
-  if (!is_available() || !impl_->ensure_buffers(src_rgb.width(), src_rgb.height())) return false;
-  pack_image3f(src_rgb, static_cast<float*>(impl_->rgb_stage.mapped));
-  uint32_t count = static_cast<uint32_t>(src_rgb.width() * src_rgb.height());
+  if (!is_available() || !impl_->ensure_capacity(src_rgb.width(), src_rgb.height(), 1)) return false;
+  pack_linear_rgb(src_rgb, static_cast<float*>(impl_->stg_src_rgb.mapped));
+  const uint32_t count = static_cast<uint32_t>(src_rgb.width() * src_rgb.height());
+  const uint32_t offs[2] = {0, 0};
+
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   vkBeginCommandBuffer(impl_->cmd, &bi);
+  VkBufferCopy cp{0, 0, impl_->img_stride};
+  vkCmdCopyBuffer(impl_->cmd, impl_->stg_src_rgb.buf, impl_->dev_src_rgb.buf, 1, &cp);
+  VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+  vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b1, 0, nullptr, 0, nullptr);
   vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_xyb);
-  vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_src, 0, nullptr);
+  vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_src, 2, offs);
   vkCmdPushConstants(impl_->cmd, impl_->pl_xyb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &count);
   vkCmdDispatch(impl_->cmd, (count + 255) / 256, 1, 1);
   vkEndCommandBuffer(impl_->cmd);
-  if (!impl_->submit_and_wait()) return false;
-  impl_->res_w = src_rgb.width();
-  impl_->res_h = src_rgb.height();
+  if (!impl_->submit(true)) return false;
+  impl_->res_w = src_rgb.width(); impl_->res_h = src_rgb.height();
   return true;
 }
 
 bool VulkanComputeEngine::linear_rgb_to_xyb_gpu(const color::Image3F& rgb, color::Image3F& out_xyb) {
   if (!upload_source_linear_rgb(rgb)) return false;
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  vkBeginCommandBuffer(impl_->cmd, &bi);
+  VkBufferCopy cp{0, 0, impl_->img_stride};
+  vkCmdCopyBuffer(impl_->cmd, impl_->dev_src_xyb.buf, impl_->stg_xyb_read.buf, 1, &cp);
+  vkEndCommandBuffer(impl_->cmd);
+  if (!impl_->submit(true)) return false;
   out_xyb.allocate(rgb.width(), rgb.height());
-  unpack_image3f(static_cast<const float*>(impl_->src_xyb.mapped), out_xyb);
+  const float* src = static_cast<const float*>(impl_->stg_xyb_read.mapped);
+  const size_t n = static_cast<size_t>(rgb.width()) * rgb.height();
+  for (int c = 0; c < 3; ++c) {
+    for (int y = 0; y < rgb.height(); ++y) {
+      std::memcpy(out_xyb.row(c, y), src + c * n + static_cast<size_t>(y) * rgb.width(),
+                  static_cast<size_t>(rgb.width()) * sizeof(float));
+    }
+  }
   return true;
 }
 
 std::optional<GpuFrameMetrics> VulkanComputeEngine::evaluate_encode_against_resident_source(
     const color::Image3F& enc_rgb) {
-  if (!is_available() || enc_rgb.width() != impl_->res_w || enc_rgb.height() != impl_->res_h) {
-    return std::nullopt;
-  }
-  pack_image3f(enc_rgb, static_cast<float*>(impl_->rgb_stage.mapped));
-  uint32_t count = static_cast<uint32_t>(enc_rgb.width() * enc_rgb.height());
-  uint32_t tx = static_cast<uint32_t>((enc_rgb.width() + 15) / 16);
-  uint32_t ty = static_cast<uint32_t>((enc_rgb.height() + 15) / 16);
-  uint32_t tile_pc[3] = {static_cast<uint32_t>(enc_rgb.width()), static_cast<uint32_t>(enc_rgb.height()), tx};
+  if (!is_available() || enc_rgb.width() != impl_->res_w || enc_rgb.height() != impl_->res_h) return std::nullopt;
+  pack_linear_rgb(enc_rgb, static_cast<float*>(impl_->stg_enc_rgb.mapped));
+  const uint32_t count = static_cast<uint32_t>(enc_rgb.width() * enc_rgb.height());
+  const uint32_t tx = static_cast<uint32_t>((enc_rgb.width() + 15) / 16);
+  const uint32_t ty = static_cast<uint32_t>((enc_rgb.height() + 15) / 16);
+  const uint32_t tile_pc[3] = {static_cast<uint32_t>(enc_rgb.width()), static_cast<uint32_t>(enc_rgb.height()), tx};
+  const uint32_t offs2[2] = {0, 0}, offs3[3] = {0, 0, 0};
 
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   vkBeginCommandBuffer(impl_->cmd, &bi);
+  VkBufferCopy cp_in{0, 0, impl_->img_stride};
+  vkCmdCopyBuffer(impl_->cmd, impl_->stg_enc_rgb.buf, impl_->dev_enc_rgb.buf, 1, &cp_in);
+  VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+  vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b1, 0, nullptr, 0, nullptr);
   vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_xyb);
-  vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_enc, 0, nullptr);
+  vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_enc, 2, offs2);
   vkCmdPushConstants(impl_->cmd, impl_->pl_xyb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &count);
   vkCmdDispatch(impl_->cmd, (count + 255) / 256, 1, 1);
-
-  VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-  mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-  vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-
+  VkMemoryBarrier b2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+  vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
   vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_tile);
-  vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_tile, 0, 1, &impl_->ds_tile, 0, nullptr);
+  vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_tile, 0, 1, &impl_->ds_tile, 3, offs3);
   vkCmdPushConstants(impl_->cmd, impl_->pl_tile, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, tile_pc);
   vkCmdDispatch(impl_->cmd, tx, ty, 1);
+  VkMemoryBarrier b3{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+  vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b3, 0, nullptr, 0, nullptr);
+  VkBufferCopy cp_out{0, 0, impl_->tile_stride};
+  vkCmdCopyBuffer(impl_->cmd, impl_->dev_tiles.buf, impl_->stg_tiles.buf, 1, &cp_out);
   vkEndCommandBuffer(impl_->cmd);
-  if (!impl_->submit_and_wait()) return std::nullopt;
+  if (!impl_->submit(true)) return std::nullopt;
+  return reduce_tiles(static_cast<const TileOutHost*>(impl_->stg_tiles.mapped), static_cast<size_t>(tx) * ty);
+}
 
-  const auto* tiles = static_cast<const TileOutHost*>(impl_->tile_out.mapped);
-  const size_t ntiles = static_cast<size_t>(tx) * ty;
-  double l1 = 0.0, l4 = 0.0, sv = 0.0, ev = 0.0, peak = 0.0, px = 0.0;
-  for (size_t i = 0; i < ntiles; ++i) {
-    l1 += tiles[i].l1_sum;
-    l4 += tiles[i].l4_sum;
-    sv += tiles[i].src_var_y;
-    ev += tiles[i].enc_var_y;
-    peak = std::max(peak, static_cast<double>(tiles[i].tile_rms));
-    px += tiles[i].valid_px;
+bool VulkanComputeEngine::dispatch_batch_async(
+    int num_pairs, int width, int height,
+    const std::function<void(int pair_idx, float* src_rgb_dst, float* enc_rgb_dst)>& packer) {
+  if (!is_available() || num_pairs <= 0 || !impl_->ensure_capacity(width, height, num_pairs)) return false;
+  auto* base_src = static_cast<uint8_t*>(impl_->stg_src_rgb.mapped);
+  auto* base_enc = static_cast<uint8_t*>(impl_->stg_enc_rgb.mapped);
+  for (int p = 0; p < num_pairs; ++p) {
+    packer(p, reinterpret_cast<float*>(base_src + p * impl_->img_stride),
+           reinterpret_cast<float*>(base_enc + p * impl_->img_stride));
   }
-  GpuFrameMetrics out;
-  out.xyb_l1_mean = px > 0.0 ? l1 / px : 0.0;
-  out.xyb_l4_norm = px > 0.0 ? std::pow(l4 / px, 0.25) : 0.0;
-  out.peak_tile_rms = peak;
-  out.y_var_retention = sv > 1e-8 ? std::sqrt(ev / sv) : 1.0;
+
+  const uint32_t count = static_cast<uint32_t>(width * height);
+  const uint32_t tx = static_cast<uint32_t>((width + 15) / 16);
+  const uint32_t ty = static_cast<uint32_t>((height + 15) / 16);
+  const uint32_t tile_pc[3] = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), tx};
+  const VkDeviceSize copy_img = impl_->img_stride * num_pairs;
+  const VkDeviceSize copy_tile = impl_->tile_stride * num_pairs;
+
+  VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  vkBeginCommandBuffer(impl_->cmd, &bi);
+  VkBufferCopy cp_img{0, 0, copy_img};
+  vkCmdCopyBuffer(impl_->cmd, impl_->stg_src_rgb.buf, impl_->dev_src_rgb.buf, 1, &cp_img);
+  vkCmdCopyBuffer(impl_->cmd, impl_->stg_enc_rgb.buf, impl_->dev_enc_rgb.buf, 1, &cp_img);
+  VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+  vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b1, 0, nullptr, 0, nullptr);
+
+  vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_xyb);
+  vkCmdPushConstants(impl_->cmd, impl_->pl_xyb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &count);
+  for (int p = 0; p < num_pairs; ++p) {
+    const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
+    const uint32_t o2[2] = {ioff, ioff};
+    vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_src, 2, o2);
+    vkCmdDispatch(impl_->cmd, (count + 255) / 256, 1, 1);
+    vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_enc, 2, o2);
+    vkCmdDispatch(impl_->cmd, (count + 255) / 256, 1, 1);
+  }
+  VkMemoryBarrier b2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+  vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
+
+  vkCmdBindPipeline(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_tile);
+  vkCmdPushConstants(impl_->cmd, impl_->pl_tile, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, tile_pc);
+  for (int p = 0; p < num_pairs; ++p) {
+    const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
+    const uint32_t toff = static_cast<uint32_t>(p * impl_->tile_stride);
+    const uint32_t o3[3] = {ioff, ioff, toff};
+    vkCmdBindDescriptorSets(impl_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_tile, 0, 1, &impl_->ds_tile, 3, o3);
+    vkCmdDispatch(impl_->cmd, tx, ty, 1);
+  }
+  VkMemoryBarrier b3{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+  vkCmdPipelineBarrier(impl_->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b3, 0, nullptr, 0, nullptr);
+  VkBufferCopy cp_out{0, 0, copy_tile};
+  vkCmdCopyBuffer(impl_->cmd, impl_->dev_tiles.buf, impl_->stg_tiles.buf, 1, &cp_out);
+  vkEndCommandBuffer(impl_->cmd);
+
+  if (!impl_->submit(false)) return false;
+  impl_->pending_pairs = num_pairs;
+  impl_->pending_ntiles = static_cast<int>(tx * ty);
+  return true;
+}
+
+std::vector<GpuFrameMetrics> VulkanComputeEngine::collect_batch_results() {
+  std::vector<GpuFrameMetrics> out;
+  if (!is_available() || impl_->pending_pairs <= 0) return out;
+  const int n = impl_->pending_pairs;
+  impl_->pending_pairs = 0;
+  if (vkWaitForFences(impl_->device, 1, &impl_->fence, VK_TRUE, 5'000'000'000ULL) != VK_SUCCESS) return out;
+  out.reserve(static_cast<size_t>(n));
+  const auto* base = static_cast<const uint8_t*>(impl_->stg_tiles.mapped);
+  for (int p = 0; p < n; ++p) {
+    const auto* tiles = reinterpret_cast<const TileOutHost*>(base + p * impl_->tile_stride);
+    out.push_back(reduce_tiles(tiles, static_cast<size_t>(impl_->pending_ntiles)));
+  }
   return out;
 }
 

@@ -76,3 +76,25 @@ FIDELIS_TEST(vulkan_rtx4090_xyb_and_tile_reduction_cpu_parity) {
   REQUIRE_NEAR(r_dist->xyb_l4_norm, std::pow(cpu_l4 * inv_n, 0.25), 1e-3);
   REQUIRE(r_dist->peak_tile_rms > 0.1);
 }
+
+FIDELIS_TEST(vulkan_batched_async_device_local_8_frames) {
+  auto vk = VulkanComputeEngine::try_create();
+  REQUIRE(vk != nullptr && vk->is_available());
+  auto src = make_rgb(160, 120, 0.0f);
+  std::vector<Image3F> encs;
+  for (int i = 0; i < 8; ++i) encs.push_back(make_rgb(160, 120, 0.01f * i));
+
+  bool ok = vk->dispatch_batch_async(8, 160, 120, [&](int idx, float* s_dst, float* e_dst) {
+    VulkanComputeEngine::pack_linear_rgb(src, s_dst);
+    VulkanComputeEngine::pack_linear_rgb(encs[static_cast<size_t>(idx)], e_dst);
+  });
+  REQUIRE(ok);
+  auto res = vk->collect_batch_results();
+  REQUIRE(res.size() == 8);
+  REQUIRE_NEAR(res[0].xyb_l1_mean, 0.0, 1e-5);
+  REQUIRE_NEAR(res[0].peak_tile_rms, 0.0, 1e-5);
+  for (size_t i = 1; i < 8; ++i) {
+    REQUIRE(res[i].xyb_l1_mean > res[i - 1].xyb_l1_mean);
+    REQUIRE(res[i].peak_tile_rms > res[i - 1].peak_tile_rms);
+  }
+}
