@@ -58,7 +58,24 @@ struct SourceGrainPrecompute {
   std::vector<GrainTileStats> tiles;
 };
 
+struct GrainScratch {
+  PlaneF perc, lin, g1, g2, g4, fine, med, coarse, tmp;
+  std::vector<double> tile_retentions;
+};
+
+void precompute_grain_source(const color::Image3F& src_linear_rgb,
+                             SourceGrainPrecompute& out,
+                             GrainScratch& scratch);
+
 [[nodiscard]] SourceGrainPrecompute precompute_grain_source(const color::Image3F& src_linear_rgb);
+
+[[nodiscard]] GrainFrameResult evaluate_grain_texture(
+    const SourceGrainPrecompute& src_pre,
+    const color::Image3F& enc_linear_rgb,
+    const PlaneF* prev_src_hf,
+    const PlaneF* prev_enc_hf,
+    PlaneF* out_enc_hf,
+    GrainScratch& scratch);
 
 [[nodiscard]] GrainFrameResult evaluate_grain_texture(
     const SourceGrainPrecompute& src_pre,
@@ -66,5 +83,12 @@ struct SourceGrainPrecompute {
     const PlaneF* prev_src_hf = nullptr,
     const PlaneF* prev_enc_hf = nullptr,
     PlaneF* out_enc_hf = nullptr);
+
+[[nodiscard]] double compute_temporal_grain_refresh(
+    const PlaneF& cur_src_hf, const PlaneF& prev_src_hf,
+    const PlaneF& cur_enc_hf, const PlaneF& prev_enc_hf,
+    const std::vector<uint8_t>& non_edge_mask, double source_grain_sigma);
+
+void recompute_grain_score(GrainFrameResult& res) noexcept;
 
 }  // namespace fidelis::metrics
