@@ -32,11 +32,44 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug"
       }
+    },
+    {
+      "name": "ci-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>",
+        "CMAKE_INSTALL_PREFIX": "$env{USERPROFILE}/programs/fidelis"
+      }
+    },
+    {
+      "name": "msvc-release",
+      "displayName": "MSVC Release (Developer PowerShell / CI)",
+      "inherits": "ci-base",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "clang-cl-release",
+      "displayName": "clang-cl Release (LLVM / CI)",
+      "inherits": "ci-base",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang-cl",
+        "CMAKE_LINKER": "lld-link",
+        "CMAKE_RC_COMPILER": "llvm-rc",
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     }
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "release" },
-    { "name": "debug", "configurePreset": "debug" }
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "msvc-release", "configurePreset": "msvc-release" },
+    { "name": "clang-cl-release", "configurePreset": "clang-cl-release" }
   ],
   "testPresets": [
     {
@@ -47,6 +80,16 @@
     {
       "name": "debug",
       "configurePreset": "debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc-release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "clang-cl-release",
+      "configurePreset": "clang-cl-release",
       "output": { "outputOnFailure": true }
     }
   ]

@@ -4,6 +4,11 @@
 
 <h1 align="center">Fidelis</h1>
 <p align="center"><strong>Native C++23 + AVX2 + Vulkan Compute Video Transparency Verification Suite</strong></p>
+<p align="center">
+  <a href="https://github.com/Giorgi-Apriashvili/Fidelis/actions/workflows/build.yml">
+    <img src="https://github.com/Giorgi-Apriashvili/Fidelis/actions/workflows/build.yml/badge.svg" alt="Build Status" />
+  </a>
+</p>
 
 **Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film & Blu-ray video encoding workflows. Its flagship v0.1 component grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a scientifically calibrated **`0.00 – 100.00` Transparency Scale**.
 
@@ -43,14 +48,45 @@ Per-frame regime-adaptive scores are pooled over ~1-second temporal windows usin
 
 ---
 
-## Build & Test
+## Install & Auto-Update (Windows x64)
 
-Requires CMake 3.25+, Ninja, Clang 22 (or MSVC with C++23), Windows SDK, and Vulkan SDK (`glslc`).
+Prebuilt releases are published on the [GitHub Releases](https://github.com/Giorgi-Apriashvili/Fidelis/releases) page with SHA-256 checksums (`SHA256SUMS.txt`):
+
+- **Per-user Installer (`fidelis-<version>-windows-x64-setup.exe`)**: Installs to `%USERPROFILE%\programs\fidelis` with no admin rights required and adds `bin` to your user `PATH` (preserving `%VAR%` entries).
+- **Portable Zip (`fidelis-<version>-windows-x64.zip`)**: Extract anywhere and run `fidelis.exe` directly.
+
+### Built-In Self-Updater
+
+Fidelis verifies every downloaded release against `SHA256SUMS.txt` using Windows CNG SHA-256 before replacing any binary, and refuses unverified or mismatched payloads:
+
+```powershell
+# Check if a newer release is available without modifying anything
+fidelis update --check
+
+# Download, verify SHA-256, and upgrade in place (portable zip or silent Inno Setup upgrade)
+fidelis update
+```
+
+---
+
+## Build, Package & Release
+
+Requires CMake 3.25+, Ninja, Clang 22 or MSVC (C++23), Windows SDK, and Vulkan SDK (`glslc`).
 
 ```powershell
 cmake --preset release
 cmake --build --preset release
 ctest --preset release --output-on-failure
+
+# Build release artifacts (portable .zip + Inno Setup -setup.exe) into build/release/dist/
+cmake --build --preset release --target dist
+```
+
+Tagging a release (`vX.Y.Z` matching `project(Fidelis VERSION X.Y.Z)` in `CMakeLists.txt`) triggers the GitHub Actions workflow to build and test both `msvc-release` and `clang-cl-release`, package the portable `.zip` and Inno Setup `-setup.exe`, generate `SHA256SUMS.txt`, and publish the GitHub Release automatically:
+
+```powershell
+git tag v0.1.0
+git push origin main v0.1.0
 ```
 
 ---
@@ -98,7 +134,7 @@ libs/
 ├── fidelis-compute/  # Headless Vulkan 1.3 compute engine + embedded SPIR-V shaders
 └── fidelis-grading/  # 1-to-N single-pass pipeline, 0-100 calibration, worst-scene diagnosis
 apps/
-└── fidelis-cli/      # Terminal CLI (`fidelis check` / `fidelis info`) + JSON exporter
+└── fidelis-cli/      # Terminal CLI (`fidelis check` / `info` / `update`) + JSON & log exporters
 tests/                # Parallel unit, Vulkan GPU parity, live AviSynth+, and CLI E2E suites
 ```
 

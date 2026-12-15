@@ -1,0 +1,154 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  build:
+    name: ${{ matrix.preset }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [msvc-release, clang-cl-release]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches project(VERSION)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $match = Select-String -Path CMakeLists.txt -Pattern 'VERSION\s+(\d+\.\d+\.\d+)' | Select-Object -First 1
+          $version = $match.Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "tag ${{ github.ref_name }} does not match project version v$version in CMakeLists.txt"
+          }
+          Write-Output "tag matches project version v$version"
+
+      # Provides cl/link/rc/mt for msvc-release and sets VCToolsInstallDir for STL version check.
+      - name: MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # Ensure clang-cl meets the Visual Studio STL's minimum Clang version requirement.
+      - name: Put a clang-cl that fits the STL on PATH
+        if: matrix.preset == 'clang-cl-release'
+        timeout-minutes: 15
+        shell: pwsh
+        env:
+          LLVM_FALLBACK: 22.1.8
+        run: |
+          $need = 0
+          $yvals = Join-Path $env:VCToolsInstallDir 'include\yvals_core.h'
+          if ((Test-Path $yvals) -and ((Get-Content -Raw $yvals) -match 'expected Clang (\d+)')) { $need = [int]$Matches[1] }
+          function Get-ClangVersion([string]$dir) {
+            $exe = Join-Path $dir 'clang-cl.exe'
+            if (-not (Test-Path $exe)) { return $null }
+            foreach ($tool in 'lld-link.exe', 'llvm-rc.exe') { if (-not (Test-Path (Join-Path $dir $tool))) { return $null } }
+            if ((& $exe --version | Select-Object -First 1) -match 'version (\d+\.\d+\.\d+)') { return [version]$Matches[1] }
+            return $null
+          }
+          $found = @(Join-Path $env:VCINSTALLDIR 'Tools\Llvm\x64\bin'; 'C:\Program Files\LLVM\bin') |
+            ForEach-Object { [pscustomobject]@{ Dir = $_; Version = (Get-ClangVersion $_) } } |
+            Where-Object { $_.Version }
+          $found | ForEach-Object { Write-Output "found clang-cl $($_.Version) in $($_.Dir)" }
+          $best = $found | Where-Object { $_.Version.Major -ge $need } | Sort-Object Version -Descending | Select-Object -First 1
+          if (-not $best) {
+            Write-Output "no clang-cl here meets the STL's Clang ${need}: installing LLVM $env:LLVM_FALLBACK"
+            $setup = Join-Path $env:RUNNER_TEMP "LLVM-$env:LLVM_FALLBACK-win64.exe"
+            Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_FALLBACK/LLVM-$env:LLVM_FALLBACK-win64.exe" -OutFile $setup
+            Start-Process -Wait -FilePath $setup -ArgumentList '/S', '/D=C:\llvm-ci'
+            $best = [pscustomobject]@{ Dir = 'C:\llvm-ci\bin'; Version = (Get-ClangVersion 'C:\llvm-ci\bin') }
+            if (-not $best.Version -or $best.Version.Major -lt $need) { throw "LLVM $env:LLVM_FALLBACK did not install a clang-cl that meets Clang $need" }
+          }
+          Write-Output "using clang-cl $($best.Version) from $($best.Dir) (the STL wants Clang $need or newer)"
+          Add-Content -Path $env:GITHUB_PATH -Value $best.Dir
+
+      # Full LunarG Vulkan SDK provides headers, vulkan-1.lib, and glslc.exe for SPIR-V shaders.
+      - name: Install Vulkan SDK
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: latest
+          cache: true
+
+      - name: Verify Vulkan SDK tools
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "$env:VULKAN_SDK\Bin\glslc.exe")) { throw "glslc.exe missing in $env:VULKAN_SDK" }
+          if (-not (Test-Path "$env:VULKAN_SDK\Lib\vulkan-1.lib")) { throw "vulkan-1.lib missing in $env:VULKAN_SDK" }
+          glslc --version
+
+      # FFmpeg and AviSynth+ 3.7.3 runtime DLL enable live container and .avs CTest suites.
+      - name: Install runtime test dependencies (FFmpeg + AviSynth+)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+          }
+          ffmpeg -version | Select-Object -First 1
+
+          $avsArchive = Join-Path $env:RUNNER_TEMP 'AviSynthPlus_3.7.3_20230715-filesonly.7z'
+          $avsDir = Join-Path $env:RUNNER_TEMP 'avisynth-plus'
+          Invoke-WebRequest -Uri 'https://github.com/AviSynth/AviSynthPlus/releases/download/v3.7.3/AviSynthPlus_3.7.3_20230715-filesonly.7z' -OutFile $avsArchive
+          7z x -y "-o$avsDir" $avsArchive | Out-Null
+          $avsDll = Get-ChildItem -Path $avsDir -Recurse -Filter 'AviSynth.dll' | Where-Object { $_.DirectoryName -match 'x64' } | Select-Object -First 1
+          if (-not $avsDll) { throw "x64 AviSynth.dll not found in extracted AviSynth+ archive" }
+          Write-Output "adding $($avsDll.DirectoryName) to GITHUB_PATH"
+          Add-Content -Path $env:GITHUB_PATH -Value $avsDll.DirectoryName
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+      # Inno Setup 6 is preinstalled on windows-latest, so dist produces both .zip and -setup.exe.
+      - name: Package (portable zip + Inno Setup installer)
+        if: matrix.preset == 'msvc-release'
+        run: cmake --build --preset msvc-release --target dist
+
+      # `fidelis update` refuses any download that does not match this SHA256SUMS.txt file.
+      - name: Checksums
+        if: matrix.preset == 'msvc-release'
+        shell: pwsh
+        working-directory: build/msvc-release/dist
+        run: |
+          Get-ChildItem -File | Where-Object { $_.Extension -in '.zip', '.exe' } | Sort-Object Name |
+            ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } |
+            Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - name: Upload artifacts
+        if: matrix.preset == 'msvc-release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fidelis-windows-x64
+          path: |
+            build/msvc-release/dist/*.zip
+            build/msvc-release/dist/*.exe
+            build/msvc-release/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fidelis-windows-x64
+          path: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

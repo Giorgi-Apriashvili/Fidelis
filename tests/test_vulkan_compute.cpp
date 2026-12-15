@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 
 using namespace fidelis::color;
@@ -30,7 +31,13 @@ Image3F make_rgb(int w, int h, float offset = 0.0f) {
 
 FIDELIS_TEST(vulkan_rtx4090_xyb_and_tile_reduction_cpu_parity) {
   auto vk = VulkanComputeEngine::try_create();
-  REQUIRE(vk != nullptr && vk->is_available());
+  if (!vk || !vk->is_available()) {
+    if (const char* req = std::getenv("FIDELIS_REQUIRE_VULKAN"); req && req[0] != '\0') {
+      REQUIRE(vk != nullptr && vk->is_available());
+    }
+    std::cout << "  [SKIP] No Vulkan physical GPU available\n";
+    return;
+  }
   std::cout << "  Vulkan GPU active: " << vk->device_name() << "\n";
 
   auto src = make_rgb(160, 120, 0.0f);
@@ -80,7 +87,13 @@ FIDELIS_TEST(vulkan_rtx4090_xyb_and_tile_reduction_cpu_parity) {
 
 FIDELIS_TEST(vulkan_batched_async_device_local_8_frames) {
   auto vk = VulkanComputeEngine::try_create();
-  REQUIRE(vk != nullptr && vk->is_available());
+  if (!vk || !vk->is_available()) {
+    if (const char* req = std::getenv("FIDELIS_REQUIRE_VULKAN"); req && req[0] != '\0') {
+      REQUIRE(vk != nullptr && vk->is_available());
+    }
+    std::cout << "  [SKIP] No Vulkan physical GPU available\n";
+    return;
+  }
   auto src = make_rgb(160, 120, 0.0f);
   std::vector<Image3F> encs;
   for (int i = 0; i < 8; ++i) encs.push_back(make_rgb(160, 120, 0.01f * i));

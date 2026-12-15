@@ -100,15 +100,32 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
   REQUIRE(rc_help == 0);
   for (char ch : out_help) REQUIRE(static_cast<unsigned char>(ch) < 128);
 
-  // 1. Test `fidelis info source.avs`
+  // 1. Test `fidelis info source.avs` (falls back to built-in ColorBarsHD + cropped MKV when BestSource is absent)
+  fs::path check_src = src_avs;
   auto [rc_info, out_info] = run_cmd_capture("\"" + cli.string() + "\" info \"" + src_avs.string() + "\"");
-  REQUIRE(rc_info == 0);
-  REQUIRE(out_info.find("320x192") != std::string::npos);
-  REQUIRE(out_info.find("AviSynth+") != std::string::npos);
+  if (rc_info == 0) {
+    REQUIRE(out_info.find("320x192") != std::string::npos);
+    REQUIRE(out_info.find("AviSynth+") != std::string::npos);
+  } else {
+    const fs::path info_avs = dir / "info_builtin.avs";
+    {
+      std::ofstream avs(info_avs);
+      avs << "ColorBarsHD(width=320, height=240)\nConvertToYUV420(matrix=\"Rec709\")\nCrop(0, 24, -0, -24)\nTrim(0, 13)\n";
+    }
+    auto [rc_bi, out_bi] = run_cmd_capture("\"" + cli.string() + "\" info \"" + info_avs.string() + "\"");
+    REQUIRE(rc_bi == 0);
+    REQUIRE(out_bi.find("320x192") != std::string::npos);
+    REQUIRE(out_bi.find("AviSynth+") != std::string::npos);
 
-  // 2. Test `fidelis check source.avs enc_mid.mkv enc_high.mkv enc_low.mkv --json report.json --log`
-  const fs::path default_log = dir / "source_fidelis_check.log";
-  std::string check_cmd = "\"" + cli.string() + "\" check \"" + src_avs.string() + "\" \"" +
+    const fs::path src_cropped = dir / "source_cropped.mkv";
+    enc_cmd("-vf crop=320:192:0:24 -c:v libx264 -crf 0 -pix_fmt yuv420p \"" + src_cropped.string() + "\"");
+    check_src = src_cropped;
+  }
+
+  // 2. Test `fidelis check <source> enc_mid.mkv enc_high.mkv enc_low.mkv --json report.json --log`
+  const fs::path default_log = dir / (check_src.stem().string() + "_fidelis_check.log");
+  const std::string expected_header = std::string("Fidelis v") + FIDELIS_VERSION + " | Source: " + check_src.filename().string();
+  std::string check_cmd = "\"" + cli.string() + "\" check \"" + check_src.string() + "\" \"" +
                           enc_mid.string() + "\" \"" + enc_hi.string() + "\" \"" +
                           enc_lo.string() + "\" --json \"" + rep_json.string() + "\" --log --no-progress";
   auto [rc_chk, out_chk] = run_cmd_capture(check_cmd);
@@ -123,15 +140,15 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
     std::stringstream lbuf;
     lbuf << lfs.rdbuf();
     std::string log_txt = lbuf.str();
-    REQUIRE(log_txt.find("Fidelis v0.1.0 | Source: source.avs") != std::string::npos);
+    REQUIRE(log_txt.find(expected_header) != std::string::npos);
     REQUIRE(log_txt.find("Date: ") != std::string::npos);
     REQUIRE(log_txt.find("Worst Scene Windows (Diagnostic Breakdown):") != std::string::npos);
     REQUIRE(log_txt.find("enc_high.mkv") != std::string::npos);
     for (char ch : log_txt) REQUIRE(static_cast<unsigned char>(ch) < 128);
   }
 
-  // 2b. Verify running --log again appends to the existing source_fidelis_check.log rather than overwriting
-  std::string append_cmd = "\"" + cli.string() + "\" check \"" + src_avs.string() + "\" \"" +
+  // 2b. Verify running --log again appends to the existing default log rather than overwriting
+  std::string append_cmd = "\"" + cli.string() + "\" check \"" + check_src.string() + "\" \"" +
                            enc_hi.string() + "\" --log --no-progress";
   auto [rc_app, out_app] = run_cmd_capture(append_cmd);
   REQUIRE(rc_app == 0);
@@ -141,9 +158,9 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
     std::stringstream lbuf;
     lbuf << lfs.rdbuf();
     std::string log_txt = lbuf.str();
-    size_t first = log_txt.find("Fidelis v0.1.0 | Source: source.avs");
+    size_t first = log_txt.find(expected_header);
     REQUIRE(first != std::string::npos);
-    size_t second = log_txt.find("Fidelis v0.1.0 | Source: source.avs", first + 1);
+    size_t second = log_txt.find(expected_header, first + 1);
     REQUIRE(second != std::string::npos);
     REQUIRE(log_txt.find("enc_low.mkv") != std::string::npos);  // Preserved from first run
     for (char ch : log_txt) REQUIRE(static_cast<unsigned char>(ch) < 128);
