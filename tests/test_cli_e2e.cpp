@@ -1,0 +1,145 @@
+#include "fidelis_test.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::pair<int, std::string> run_cmd_capture(const std::string& cmd) {
+  std::string out;
+  std::string wrapped = "\"" + cmd + " 2>&1\"";
+  FILE* fp = _popen(wrapped.c_str(), "r");
+  if (!fp) return {-1, ""};
+  char buf[512];
+  while (std::fgets(buf, sizeof(buf), fp)) out += buf;
+  int rc = _pclose(fp);
+  return {rc, out};
+}
+
+double extract_score_for_encode(const std::string& json, const std::string& enc_name) {
+  auto pos = json.find("\"" + enc_name + "\"");
+  if (pos == std::string::npos) return -1.0;
+  auto sc = json.find("\"transparency_score\":", pos);
+  if (sc == std::string::npos) return -1.0;
+  return std::stod(json.substr(sc + 21));
+}
+
+void write_grainy_letterbox_y4m(const fs::path& p, int w, int h, int frames, int bar) {
+  std::ofstream ofs(p, std::ios::binary);
+  ofs << "YUV4MPEG2 W" << w << " H" << h << " F24:1 Ip A1:1 C420mpeg2\n";
+  std::vector<uint8_t> ybuf(w * h), cbuf((w / 2) * (h / 2), 128);
+  for (int f = 0; f < frames; ++f) {
+    ofs << "FRAME\n";
+    uint32_t st = 777u + static_cast<uint32_t>(f) * 3571u;
+    for (int y = 0; y < h; ++y) {
+      bool is_bar = (y < bar || y >= h - bar);
+      for (int x = 0; x < w; ++x) {
+        if (is_bar) {
+          ybuf[y * w + x] = 16;
+        } else {
+          int ay = y - bar;
+          int blk = (((x + f * 3) / 24 + ay / 24) & 1) ? 55 : 135;
+          st = st * 1664525u + 1013904223u;
+          int grain = static_cast<int>((st >> 16) % 21) - 10;
+          int v = std::clamp(blk + (x / 8) + grain, 16, 235);
+          ybuf[y * w + x] = static_cast<uint8_t>(v);
+        }
+      }
+    }
+    ofs.write(reinterpret_cast<const char*>(ybuf.data()), ybuf.size());
+    ofs.write(reinterpret_cast<const char*>(cbuf.data()), cbuf.size());
+    ofs.write(reinterpret_cast<const char*>(cbuf.data()), cbuf.size());
+  }
+}
+
+}  // namespace
+
+FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
+  const fs::path cli = FIDELIS_CLI_PATH;
+  REQUIRE(fs::exists(cli));
+
+  const fs::path dir = fs::temp_directory_path() / "fidelis_cli_e2e_test";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  const fs::path src_y4m = dir / "source_uncropped.y4m";
+  const fs::path src_mkv = dir / "source_uncropped.mkv";
+  const fs::path src_avs = dir / "source.avs";
+  const fs::path enc_hi = dir / "enc_high.mkv";
+  const fs::path enc_mid = dir / "enc_mid.mkv";
+  const fs::path enc_lo = dir / "enc_low.mkv";
+  const fs::path rep_json = dir / "report.json";
+  const fs::path rep_auto = dir / "report_auto.json";
+
+  write_grainy_letterbox_y4m(src_y4m, 320, 240, 14, 24);
+
+  auto enc_cmd = [&](const std::string& args) {
+    REQUIRE(std::system(("ffmpeg -y -v error -i \"" + src_y4m.string() + "\" " + args).c_str()) == 0);
+  };
+  enc_cmd("-c:v libx264 -crf 0 -pix_fmt yuv420p \"" + src_mkv.string() + "\"");
+  enc_cmd("-vf crop=320:192:0:24 -c:v libx264 -crf 10 -tune grain -pix_fmt yuv420p \"" + enc_hi.string() + "\"");
+  enc_cmd("-vf crop=320:192:0:24 -c:v libx264 -crf 24 -pix_fmt yuv420p \"" + enc_mid.string() + "\"");
+  enc_cmd("-vf crop=320:192:0:24 -c:v libx264 -crf 38 -pix_fmt yuv420p \"" + enc_lo.string() + "\"");
+
+  // Realistic pre-encode AviSynth+ script cropping source MKV
+  {
+    std::ofstream avs(src_avs);
+    avs << "BSSource(\"" << src_mkv.filename().string() << "\", cachemode=0)\n";
+    avs << "Crop(0, 24, -0, -24)\n";
+  }
+
+  // 1. Test `fidelis info source.avs`
+  auto [rc_info, out_info] = run_cmd_capture("\"" + cli.string() + "\" info \"" + src_avs.string() + "\"");
+  REQUIRE(rc_info == 0);
+  REQUIRE(out_info.find("320x192") != std::string::npos);
+  REQUIRE(out_info.find("AviSynth+") != std::string::npos);
+
+  // 2. Test `fidelis check source.avs enc_mid.mkv enc_high.mkv enc_low.mkv --json report.json`
+  std::string check_cmd = "\"" + cli.string() + "\" check \"" + src_avs.string() + "\" \"" +
+                          enc_mid.string() + "\" \"" + enc_hi.string() + "\" \"" +
+                          enc_lo.string() + "\" --json \"" + rep_json.string() + "\" --no-progress";
+  auto [rc_chk, out_chk] = run_cmd_capture(check_cmd);
+  REQUIRE(rc_chk == 0);
+  REQUIRE(fs::exists(rep_json));
+  std::cout << out_chk << "\n";
+
+  std::string js;
+  {
+    std::ifstream ifs(rep_json);
+    std::stringstream buf;
+    buf << ifs.rdbuf();
+    js = buf.str();
+  }
+  double s_hi = extract_score_for_encode(js, "enc_high.mkv");
+  double s_mid = extract_score_for_encode(js, "enc_mid.mkv");
+  double s_lo = extract_score_for_encode(js, "enc_low.mkv");
+  REQUIRE(s_hi > 85.0);
+  REQUIRE(s_hi > s_mid + 3.0);
+  REQUIRE(s_mid > s_lo + 5.0);
+
+  // 3. Test uncropped letterboxed source.mkv vs cropped enc_high.mkv (auto-crop warning!)
+  std::string auto_cmd = "\"" + cli.string() + "\" check \"" + src_mkv.string() + "\" \"" +
+                         enc_hi.string() + "\" --json \"" + rep_auto.string() + "\" --no-progress";
+  auto [rc_auto, out_auto] = run_cmd_capture(auto_cmd);
+  REQUIRE(rc_auto == 0);
+  REQUIRE(out_auto.find("[WARN]") != std::string::npos);
+  REQUIRE(out_auto.find("auto-cropped") != std::string::npos);
+
+  double s_hi_auto = -1.0;
+  {
+    std::ifstream ifs2(rep_auto);
+    std::stringstream buf2;
+    buf2 << ifs2.rdbuf();
+    s_hi_auto = extract_score_for_encode(buf2.str(), "enc_high.mkv");
+  }
+  REQUIRE_NEAR(s_hi_auto, s_hi, 1.5);
+
+  fs::remove_all(dir);
+}

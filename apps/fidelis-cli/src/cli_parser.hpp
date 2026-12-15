@@ -1,0 +1,114 @@
+#pragma once
+
+#include "fidelis/grading/transparency_grader.hpp"
+
+#include <expected>
+#include <filesystem>
+#include <format>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace fidelis::cli {
+
+enum class Command { Help, Version, Check, Info };
+
+struct ParsedArgs {
+  Command cmd = Command::Help;
+  std::filesystem::path source;
+  std::vector<std::filesystem::path> encodes;
+  std::optional<std::filesystem::path> json_out;
+  bool no_progress = false;
+  grading::GradeOptions opts;
+};
+
+inline std::expected<core::CropRect, std::string> parse_crop_rect(std::string_view s) {
+  int vals[4] = {};
+  std::stringstream ss{std::string(s)};
+  std::string tok;
+  int idx = 0;
+  while (std::getline(ss, tok, ':') && idx < 4) {
+    try { vals[idx++] = std::stoi(tok); }
+    catch (...) { return std::unexpected("Invalid integer in --crop (expected x:y:w:h)"); }
+  }
+  if (idx != 4 || vals[2] <= 0 || vals[3] <= 0 || vals[0] < 0 || vals[1] < 0) {
+    return std::unexpected("Invalid --crop format; expected x:y:w:h with positive w,h");
+  }
+  return core::CropRect{vals[0], vals[1], vals[2], vals[3]};
+}
+
+inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** argv) {
+  ParsedArgs out;
+  if (argc <= 1) return out;
+  std::string_view first = argv[1];
+  if (first == "-h" || first == "--help" || first == "help") { out.cmd = Command::Help; return out; }
+  if (first == "-v" || first == "--version" || first == "version") { out.cmd = Command::Version; return out; }
+
+  int i = 2;
+  if (first == "check") out.cmd = Command::Check;
+  else if (first == "info") out.cmd = Command::Info;
+  else return std::unexpected(std::format("Unknown command '{}'. Use 'fidelis --help'.", first));
+
+  std::vector<std::string> pos;
+  auto need_val = [&](std::string_view flag) -> std::expected<std::string_view, std::string> {
+    if (i + 1 >= argc) return std::unexpected(std::format("Missing value for {}", flag));
+    return std::string_view(argv[++i]);
+  };
+
+  for (; i < argc; ++i) {
+    std::string_view a = argv[i];
+    if (a == "--json") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      out.json_out = std::filesystem::path(*v);
+    } else if (a == "--backend") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      if (*v == "auto") out.opts.backend = grading::ComputeBackendPref::Auto;
+      else if (*v == "vulkan") out.opts.backend = grading::ComputeBackendPref::Vulkan;
+      else if (*v == "cpu") out.opts.backend = grading::ComputeBackendPref::Cpu;
+      else return std::unexpected(std::format("Invalid --backend '{}'", *v));
+    } else if (a == "--decoder") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      if (*v == "auto") out.opts.decoder = io::DecoderBackend::Auto;
+      else if (*v == "avs") out.opts.decoder = io::DecoderBackend::AviSynth;
+      else if (*v == "ffmpeg") out.opts.decoder = io::DecoderBackend::Ffmpeg;
+      else if (*v == "y4m") out.opts.decoder = io::DecoderBackend::Y4m;
+      else return std::unexpected(std::format("Invalid --decoder '{}'", *v));
+    } else if (a == "--start") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      out.opts.start_frame = std::stoi(std::string(*v));
+    } else if (a == "--frames") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      out.opts.max_frames = std::stoi(std::string(*v));
+    } else if (a == "--every") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      out.opts.frame_stride = std::max(1, std::stoi(std::string(*v)));
+    } else if (a == "--crop") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      auto cr = parse_crop_rect(*v); if (!cr) return std::unexpected(cr.error());
+      out.opts.manual_crop = *cr;
+    } else if (a == "--nits") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      out.opts.sdr_white_nits = std::stof(std::string(*v));
+    } else if (a == "--no-progress") {
+      out.no_progress = true;
+    } else if (a.starts_with("--")) {
+      return std::unexpected(std::format("Unknown option '{}'", a));
+    } else {
+      pos.emplace_back(a);
+    }
+  }
+
+  if (out.cmd == Command::Info) {
+    if (pos.size() != 1) return std::unexpected("Usage: fidelis info <input>");
+    out.source = pos[0];
+  } else if (out.cmd == Command::Check) {
+    if (pos.size() < 2) return std::unexpected("Usage: fidelis check <source> <enc1> [enc2 ...]");
+    out.source = pos[0];
+    for (size_t k = 1; k < pos.size(); ++k) out.encodes.emplace_back(pos[k]);
+  }
+  return out;
+}
+
+}  // namespace fidelis::cli

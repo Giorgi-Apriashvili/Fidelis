@@ -1,0 +1,158 @@
+#include "cli_parser.hpp"
+#include "json_writer.hpp"
+
+#include "fidelis/color/color_pipeline.hpp"
+#include "fidelis/io/video_source.hpp"
+#include "fidelis/metrics/grain_texture.hpp"
+
+#include <format>
+#include <iostream>
+
+using namespace fidelis;
+
+namespace {
+
+void print_help() {
+  std::cout <<
+      "Fidelis v0.1.0 — State-of-the-Art Native C++23 Video Transparency Grader\n\n"
+      "Usage:\n"
+      "  fidelis check <source> <enc1> [enc2 ...] [options]\n"
+      "  fidelis info  <input>  [--decoder auto|avs|ffmpeg|y4m]\n\n"
+      "Options:\n"
+      "  --json <file>               Export full metrics & worst scenes to JSON\n"
+      "  --backend <auto|vulkan|cpu> Compute backend (default: auto)\n"
+      "  --decoder <auto|avs|ffmpeg> Container decoder preference (default: auto)\n"
+      "  --start <frame>             Start frame index (default: 0)\n"
+      "  --frames <count>            Maximum frames to evaluate (default: all)\n"
+      "  --every <stride>            Evaluate every Nth frame (default: 1)\n"
+      "  --crop <x:y:w:h>            Manual source crop override (default: auto-detect)\n"
+      "  --nits <float>              SDR reference white luminance (default: 100.0)\n"
+      "  --no-progress               Disable interactive progress line\n";
+}
+
+const char* matrix_name(core::ColorMatrix m) {
+  switch (m) {
+    case core::ColorMatrix::BT709: return "BT.709";
+    case core::ColorMatrix::BT601: return "BT.601";
+    case core::ColorMatrix::BT2020_NCL: return "BT.2020";
+    case core::ColorMatrix::IdentityRGB: return "RGB";
+    default: return "Auto (BT.709/601)";
+  }
+}
+
+int run_info(const cli::ParsedArgs& args) {
+  auto src = io::open_video_source(args.source, args.opts.decoder);
+  if (!src.has_value()) {
+    std::cerr << "[ERROR] " << src.error() << "\n";
+    return 1;
+  }
+  const auto& m = (*src)->metadata();
+  core::PlanarFrame f0;
+  color::Image3F rgb;
+  std::string regime_str = "Unknown";
+  double sigma = 0.0;
+  if ((*src)->read_frame(0, f0).has_value()) {
+    color::convert_to_linear_rgb(f0, m, rgb);
+    auto pre = metrics::precompute_grain_source(rgb);
+    regime_str = metrics::grain_regime_name(pre.regime);
+    sigma = pre.source_grain_sigma;
+  }
+  std::cout << std::format("Input:   {}\n", args.source.string());
+  std::cout << std::format("Backend: {}\n", (*src)->backend_description());
+  std::cout << std::format("Video:   {}x{} @ {:.3f} fps ({} frames, {}-bit)\n",
+                           m.width, m.height, m.fps(), m.num_frames, m.bit_depth);
+  std::cout << std::format("Color:   {} / {}\n", matrix_name(m.matrix),
+                           m.range == core::ColorRange::Full ? "Full" : "Limited");
+  std::cout << std::format("Profile: {} (grain sigma={:.5f})\n", regime_str, sigma);
+  return 0;
+}
+
+int run_check(cli::ParsedArgs& args) {
+  if (!args.no_progress) {
+    args.opts.on_progress = [](int done, int total, double fps) {
+      const double pct = total > 0 ? (100.0 * done / total) : 100.0;
+      const double eta = (fps > 0.01 && total > done) ? (total - done) / fps : 0.0;
+      std::cerr << std::format("\r[Fidelis] Frame {}/{} ({:5.1f}%) | {:5.1f} fps | ETA {:02d}:{:02d}   ",
+                               done, total, pct, fps,
+                               static_cast<int>(eta) / 60, static_cast<int>(eta) % 60)
+                << std::flush;
+    };
+  }
+
+  auto res = grading::grade_encode_files(args.source, args.encodes, args.opts);
+  if (!args.no_progress) std::cerr << "\r" << std::string(78, ' ') << "\r";
+  if (!res.has_value()) {
+    std::cerr << "[ERROR] " << res.error() << "\n";
+    return 1;
+  }
+
+  const auto& m = res->source_meta;
+  std::cout << "=====================================================================================\n";
+  std::cout << std::format("Fidelis v0.1.0 | Source: {} ({}x{}, {:.3f} fps, {}-bit, {})\n",
+                           args.source.filename().string(), m.width, m.height, m.fps(),
+                           m.bit_depth, res->source_backend);
+  std::cout << std::format("Compute: {} | Content Profile: {} | Evaluated: {} frames\n",
+                           res->compute_backend, metrics::grain_regime_name(res->dominant_regime),
+                           res->frames_evaluated);
+  std::cout << "=====================================================================================\n";
+
+  for (const auto& r : res->reports) {
+    for (const auto& w : r.warnings) {
+      std::cout << std::format("[WARN] [{}] {}\n", r.encode_path, w);
+    }
+  }
+
+  std::cout << std::format("\n{:<4} {:<24} {:>8}  {:<28} {:>7} {:>11} {:>6} {:>6} {:>6}\n",
+                           "Rank", "Encode", "Score", "Verdict Tier", "CVVDP",
+                           "SSIMU2(M/P5)", "Grain", "Shad%", "Peak");
+  std::cout << std::string(107, '-') << "\n";
+
+  for (size_t i = 0; i < res->reports.size(); ++i) {
+    const auto& r = res->reports[i];
+    std::string label = r.encode_path;
+    if (label.size() > 24) label = label.substr(0, 21) + "...";
+    std::cout << std::format("#{:<3} {:<24} {:>8.2f}  {:<28} {:>7.3f} {:>5.1f}/{:<5.1f} {:>6.1f} {:>5.1f}% {:>6.2f}\n",
+                             i + 1, label, r.transparency_score,
+                             grading::transparency_tier_name(r.tier), r.cvvdp_jod_mean,
+                             r.ssimulacra2_mean, r.ssimulacra2_p5, r.grain_fidelity_mean,
+                             r.shadow_grain_retention * 100.0, r.butteraugli_peak_p99);
+  }
+
+  std::cout << "\nWorst Scene Windows (Diagnostic Breakdown):\n";
+  for (const auto& r : res->reports) {
+    std::cout << std::format("  {}\n", r.encode_path);
+    int shown = 0;
+    for (const auto& ww : r.worst_windows) {
+      if (shown++ >= 3) break;
+      std::cout << std::format("    [{} | frames {:>5}-{:<5}] score {:>6.2f} — {}\n",
+                               cli::format_timestamp(ww.start_sec), ww.start_frame, ww.end_frame,
+                               ww.window_score, ww.diagnosis);
+    }
+  }
+
+  if (args.json_out.has_value()) {
+    if (!cli::write_session_json(*args.json_out, args.source.string(), *res)) {
+      std::cerr << "[ERROR] Failed to write JSON report: " << args.json_out->string() << "\n";
+      return 1;
+    }
+    std::cout << "\nJSON report written to: " << args.json_out->string() << "\n";
+  }
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  auto parsed = cli::parse_cli_args(argc, argv);
+  if (!parsed.has_value()) {
+    std::cerr << "[ERROR] " << parsed.error() << "\n";
+    return 2;
+  }
+  switch (parsed->cmd) {
+    case cli::Command::Help: print_help(); return 0;
+    case cli::Command::Version: std::cout << "Fidelis 0.1.0\n"; return 0;
+    case cli::Command::Info: return run_info(*parsed);
+    case cli::Command::Check: return run_check(*parsed);
+  }
+  return 0;
+}
