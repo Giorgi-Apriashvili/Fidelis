@@ -29,4 +29,7 @@ class IVideoSource {
 [[nodiscard]] std::expected<std::unique_ptr<IVideoSource>, std::string> open_container_via_avs(
     const std::filesystem::path& path);
 
+[[nodiscard]] std::expected<std::unique_ptr<IVideoSource>, std::string> open_video_source(
+    const std::filesystem::path& path, DecoderBackend backend = DecoderBackend::Auto);
+
 }  // namespace fidelis::io
