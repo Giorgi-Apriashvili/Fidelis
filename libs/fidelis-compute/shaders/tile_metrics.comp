@@ -1,0 +1,97 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+struct TileOut {
+  float l1_sum;
+  float l4_sum;
+  float src_var_y;
+  float enc_var_y;
+  float tile_rms;
+  float valid_px;
+  float pad0;
+  float pad1;
+};
+
+layout(std430, binding = 0) readonly buffer SrcXyb { float src[]; };
+layout(std430, binding = 1) readonly buffer EncXyb { float enc[]; };
+layout(std430, binding = 2) writeonly buffer Tiles { TileOut tiles[]; };
+
+layout(push_constant) uniform Push {
+  uint width;
+  uint height;
+  uint tiles_x;
+} pc;
+
+shared float sh_l1[256];
+shared float sh_l4[256];
+shared float sh_sq[256];
+shared float sh_sy[256];
+shared float sh_ey[256];
+shared float sh_sy2[256];
+shared float sh_ey2[256];
+shared float sh_cnt[256];
+
+void main() {
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint lid = ly * 16u + lx;
+  uint x = gl_WorkGroupID.x * 16u + lx;
+  uint y = gl_WorkGroupID.y * 16u + ly;
+  uint n = pc.width * pc.height;
+
+  if (x < pc.width && y < pc.height) {
+    uint idx = y * pc.width + x;
+    float dx = abs(src[idx] - enc[idx]);
+    float sy = src[n + idx];
+    float ey = enc[n + idx];
+    float dy = abs(sy - ey);
+    float db = abs(src[2u * n + idx] - enc[2u * n + idx]);
+
+    float d = 0.16 * dx + 0.74 * dy + 0.10 * db;
+    float d2 = d * d;
+    float p = sqrt((dx * 8.0) * (dx * 8.0) + (dy * 20.0) * (dy * 20.0) + (db * 5.0) * (db * 5.0));
+
+    sh_l1[lid] = d;
+    sh_l4[lid] = d2 * d2;
+    sh_sq[lid] = p * p;
+    sh_sy[lid] = sy;
+    sh_ey[lid] = ey;
+    sh_sy2[lid] = sy * sy;
+    sh_ey2[lid] = ey * ey;
+    sh_cnt[lid] = 1.0;
+  } else {
+    sh_l1[lid] = 0.0; sh_l4[lid] = 0.0; sh_sq[lid] = 0.0;
+    sh_sy[lid] = 0.0; sh_ey[lid] = 0.0; sh_sy2[lid] = 0.0; sh_ey2[lid] = 0.0;
+    sh_cnt[lid] = 0.0;
+  }
+  barrier();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) {
+      sh_l1[lid] += sh_l1[lid + s];
+      sh_l4[lid] += sh_l4[lid + s];
+      sh_sq[lid] += sh_sq[lid + s];
+      sh_sy[lid] += sh_sy[lid + s];
+      sh_ey[lid] += sh_ey[lid + s];
+      sh_sy2[lid] += sh_sy2[lid + s];
+      sh_ey2[lid] += sh_ey2[lid + s];
+      sh_cnt[lid] += sh_cnt[lid + s];
+    }
+    barrier();
+  }
+
+  if (lid == 0u) {
+    uint tid = gl_WorkGroupID.y * pc.tiles_x + gl_WorkGroupID.x;
+    float c = max(sh_cnt[0], 1.0);
+    float ms = sh_sy[0] / c;
+    float me = sh_ey[0] / c;
+    tiles[tid].l1_sum = sh_l1[0];
+    tiles[tid].l4_sum = sh_l4[0];
+    tiles[tid].src_var_y = max(0.0, sh_sy2[0] / c - ms * ms);
+    tiles[tid].enc_var_y = max(0.0, sh_ey2[0] / c - me * me);
+    tiles[tid].tile_rms = sqrt(sh_sq[0] / c);
+    tiles[tid].valid_px = sh_cnt[0];
+    tiles[tid].pad0 = 0.0;
+    tiles[tid].pad1 = 0.0;
+  }
+}
