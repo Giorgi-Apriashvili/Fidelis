@@ -10,7 +10,7 @@
   </a>
 </p>
 
-**Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film & Blu-ray video encoding workflows. Its flagship v0.1 component grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a scientifically calibrated **`0.00 – 100.00` Transparency Scale**.
+**Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film & Blu-ray video encoding workflows. It grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a calibrated **`0.00 – 100.00` Transparency Scale**.
 
 ---
 
@@ -19,12 +19,12 @@
 - **100% Native In-Tree Psychovisual Engine** (zero external metric libraries):
   1. **Spatio-Temporal `CvvdpAnalyzer` (`castleCSF` JOD)**: Physical luminance (`cd/m²`) + D65 white-balanced opponent color (`Ach`, `RG`, `YB`) + 4-frame sustained/transient temporal decomposition with phase-uncertain contrast masking. Catches keyframe/B-frame flicker pumping, chroma bleed, and dark-scene quantization.
   2. **6-Scale XYB `Ssimulacra2Analyzer`**: Linear-RGB downsampled 6-scale opsin XYB structural similarity with asymmetric ringing/blockiness vs. smoothing/detail-loss error maps (`L1` + `L4` norms).
-  3. **Blu-ray 35mm `GrainTextureAnalyzer`**: Engineered specifically for **grainy old 35mm Blu-ray film transfers** and **clean modern digital movies**. Evaluates 3-band Difference-of-Gaussians granularity retention, dark-shadow (`< 8%` linear luma) grain retention, `P5` worst-tile **bald-patch / SAO smearing** detection, consecutive-frame **sticky/frozen wallpaper grain** detection, and **anti-oversharpening** cheat penalties.
+  3. **Blu-ray 35mm `GrainTextureAnalyzer`**: Built for **grainy old 35mm Blu-ray film transfers** and **clean modern digital movies**. Evaluates 3-band Difference-of-Gaussians granularity retention, dark-shadow (`< 8%` linear luma) grain retention, `P5` worst-tile **bald-patch / SAO smearing** detection, consecutive-frame **sticky/frozen wallpaper grain** detection, and **anti-oversharpening** cheat penalties.
   4. **`ButteraugliAnalyzer` Localized Peak Guardrail**: Detects localized `16×16` worst-case defects (ruined credits/subtitles, localized macroblocking) hidden by full-frame averages.
 - **Native AviSynth+ 3.7 (`.avs`) & Frame-Exact Container Support**:
   - Dynamically loads `avisynth.dll` (`C` ABI) directly, reading 8/10/12/14/16-bit planar YUV/RGB and AviSynth+ v8+ ITU-T H.273 frame properties (`_Matrix`, `_Transfer`, `_Primaries`, `_ColorRange`).
   - Opens `.mkv`/`.mp4` via in-memory `BestSource` (`cachemode=0`, zero disk index clutter) / `L-SMASH` / `FFMS2`, with automatic FFmpeg stream and native `.y4m` fallback.
-- **Pre-Flight Foolproof Guardrails**:
+- **Pre-Flight Alignment & Crop Checks**:
   - **Auto-Crop with Warning**: Automatically detects letterbox/pillarbox borders when comparing an uncropped source against a cropped encode, verifies spatial alignment (rejecting downscaled mismatches), applies zero-copy cropping, and logs a `[WARN]` notice.
   - **Frame-Sync Offset Detection**: Checks `±2` frame drift across random-access sources and warns/aligns automatically.
 - **1-to-N Multi-Threaded CPU + Vulkan GPU Compute Pipeline**:
