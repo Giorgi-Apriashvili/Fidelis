@@ -14,10 +14,11 @@
 
 namespace fidelis::cli {
 
-enum class Command { Help, Version, Check, Info };
+enum class Command { Help, Version, Check, Info, Update };
 
 struct ParsedArgs {
   Command cmd = Command::Help;
+  bool update_check_only = false;
   std::filesystem::path source;
   std::vector<std::filesystem::path> encodes;
   std::optional<std::filesystem::path> json_out;
@@ -74,7 +75,15 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
   int i = 2;
   if (first == "check") out.cmd = Command::Check;
   else if (first == "info") out.cmd = Command::Info;
-  else return std::unexpected(std::format("Unknown command '{}'. Use 'fidelis --help'.", first));
+  else if (first == "update") {
+    out.cmd = Command::Update;
+    for (; i < argc; ++i) {
+      std::string_view a = argv[i];
+      if (a == "--check") out.update_check_only = true;
+      else return std::unexpected(std::format("Unknown option '{}' for 'fidelis update'. Usage: fidelis update [--check]", a));
+    }
+    return out;
+  } else return std::unexpected(std::format("Unknown command '{}'. Use 'fidelis --help'.", first));
 
   std::vector<std::string> pos;
   auto need_val = [&](std::string_view flag) -> std::expected<std::string_view, std::string> {

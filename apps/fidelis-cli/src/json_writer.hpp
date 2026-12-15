@@ -8,6 +8,10 @@
 #include <sstream>
 #include <string>
 
+#ifndef FIDELIS_VERSION
+#define FIDELIS_VERSION "0.1.0"
+#endif
+
 namespace fidelis::cli {
 
 inline std::string format_timestamp(double sec) {
@@ -41,7 +45,7 @@ inline std::string serialize_session_json(const std::string& source_path,
                                           const grading::GradeSessionResult& res) {
   std::ostringstream o;
   o << "{\n";
-  o << std::format("  \"fidelis_version\": \"0.1.0\",\n");
+  o << std::format("  \"fidelis_version\": \"{}\",\n", FIDELIS_VERSION);
   o << std::format("  \"source\": \"{}\",\n", json_escape(source_path));
   o << std::format("  \"source_backend\": \"{}\",\n", json_escape(res.source_backend));
   o << std::format("  \"compute_backend\": \"{}\",\n", json_escape(res.compute_backend));

@@ -2,6 +2,7 @@
 #include "json_writer.hpp"
 
 #include "fidelis/color/color_pipeline.hpp"
+#include "fidelis/core/update.hpp"
 #include "fidelis/io/video_source.hpp"
 #include "fidelis/metrics/grain_texture.hpp"
 
@@ -16,16 +17,21 @@
 #include <windows.h>
 #endif
 
+#ifndef FIDELIS_VERSION
+#define FIDELIS_VERSION "0.1.0"
+#endif
+
 using namespace fidelis;
 
 namespace {
 
 void print_help() {
   std::cout <<
-      "Fidelis v0.1.0 - State-of-the-Art Native C++23 Video Transparency Grader\n\n"
+      "Fidelis v" FIDELIS_VERSION " - State-of-the-Art Native C++23 Video Transparency Grader\n\n"
       "Usage:\n"
-      "  fidelis check <source> <enc1> [enc2 ...] [options]\n"
-      "  fidelis info  <input>  [--decoder auto|avs|ffmpeg|y4m]\n\n"
+      "  fidelis check  <source> <enc1> [enc2 ...] [options]\n"
+      "  fidelis info   <input>  [--decoder auto|avs|ffmpeg|y4m]\n"
+      "  fidelis update [--check]\n\n"
       "Options:\n"
       "  --json <file>               Export full metrics & worst scenes to JSON\n"
       "  --log [file]                Write human-readable check log (default: <source>_fidelis_check.log)\n"
@@ -95,8 +101,8 @@ std::string format_human_report(const std::filesystem::path& source_path,
   std::ostringstream o;
   const auto& m = res.source_meta;
   o << "=====================================================================================\n";
-  o << std::format("Fidelis v0.1.0 | Source: {} ({}x{}, {:.3f} fps, {}-bit, {})\n",
-                   source_path.filename().string(), m.width, m.height, m.fps(),
+  o << std::format("Fidelis v{} | Source: {} ({}x{}, {:.3f} fps, {}-bit, {})\n",
+                   FIDELIS_VERSION, source_path.filename().string(), m.width, m.height, m.fps(),
                    m.bit_depth, res.source_backend);
   o << std::format("Compute: {} | Content Profile: {} | Evaluated: {} frames\n",
                    res.compute_backend, metrics::grain_regime_name(res.dominant_regime),
@@ -196,6 +202,7 @@ int main(int argc, char** argv) {
   SetConsoleOutputCP(CP_UTF8);
   SetConsoleCP(CP_UTF8);
 #endif
+  core::update::clean_up_at_start();
   auto parsed = cli::parse_cli_args(argc, argv);
   if (!parsed.has_value()) {
     std::cerr << "[ERROR] " << parsed.error() << "\n";
@@ -203,9 +210,10 @@ int main(int argc, char** argv) {
   }
   switch (parsed->cmd) {
     case cli::Command::Help: print_help(); return 0;
-    case cli::Command::Version: std::cout << "Fidelis 0.1.0\n"; return 0;
+    case cli::Command::Version: std::cout << "Fidelis " FIDELIS_VERSION "\n"; return 0;
     case cli::Command::Info: return run_info(*parsed);
     case cli::Command::Check: return run_check(*parsed);
+    case cli::Command::Update: return core::update::run(parsed->update_check_only);
   }
   return 0;
 }
