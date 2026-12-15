@@ -1,0 +1,130 @@
+#include "fidelis/grading/transparency_grader.hpp"
+#include "fidelis_test.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+using namespace fidelis::core;
+using namespace fidelis::io;
+using namespace fidelis::grading;
+
+namespace {
+
+enum class DistortionMode { Identical, Transparent1Lsb, DenoisedPlastic, OneRuinedScene, OversharpenHack };
+
+class SyntheticBluRaySource final : public IVideoSource {
+ public:
+  SyntheticBluRaySource(int w, int h, int frames, DistortionMode mode) : mode_(mode) {
+    meta_.width = w; meta_.height = h; meta_.num_frames = frames;
+    meta_.fps_num = 24; meta_.fps_den = 1;
+    meta_.format = PixelFormat::YUV420; meta_.sample_type = SampleType::UInt8;
+    meta_.bit_depth = 8; meta_.matrix = ColorMatrix::BT709;
+    meta_.transfer = ColorTransfer::BT709; meta_.range = ColorRange::Limited;
+  }
+
+  const VideoMetadata& metadata() const noexcept override { return meta_; }
+  bool is_random_access() const noexcept override { return true; }
+  std::string backend_description() const override { return "SyntheticBluRay"; }
+
+  std::expected<void, std::string> read_frame(int idx, PlanarFrame& out) override {
+    out.allocate(meta_.width, meta_.height, meta_.format, meta_.sample_type, meta_.bit_depth);
+    const int w = meta_.width, h = meta_.height;
+    std::vector<float> y_base(w * h);
+    std::vector<float> y_grain(w * h);
+    uint32_t st = 1000u + static_cast<uint32_t>(idx) * 7919u;
+
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        float bg = (x < w / 2) ? 45.0f : (95.0f + 50.0f * (static_cast<float>(x) / w));
+        float obj = (((x + idx * 2) / 24 + y / 24) & 1) ? 18.0f : -12.0f;
+        st = st * 1664525u + 1013904223u;
+        float g = (static_cast<float>(st >> 16) / 65535.0f - 0.5f) * 26.0f;  // 35mm grain
+        y_base[y * w + x] = bg + obj;
+        y_grain[y * w + x] = g;
+      }
+    }
+
+    for (int y = 0; y < h; ++y) {
+      uint8_t* row = out.data(0) + y * out.stride(0);
+      for (int x = 0; x < w; ++x) {
+        float val = y_base[y * w + x] + y_grain[y * w + x];
+        if (mode_ == DistortionMode::Transparent1Lsb) {
+          val = std::round(val / 2.0f) * 2.0f;  // Subtle 1-LSB quantization keeping grain intact
+        } else if (mode_ == DistortionMode::DenoisedPlastic) {
+          val = y_base[y * w + x];  // Completely stripped film grain!
+        } else if (mode_ == DistortionMode::OneRuinedScene && idx >= 18) {
+          int bx = (x / 16) * 16, by = (y / 16) * 16;
+          val = y_base[by * w + bx] * 0.65f;  // Severe macroblocking on frames 18..23
+        } else if (mode_ == DistortionMode::OversharpenHack) {
+          val = y_base[y * w + x] + y_grain[y * w + x] * 1.9f;  // Unsharp HF boost cheat
+        }
+        row[x] = static_cast<uint8_t>(std::clamp(std::lround(val), 16L, 235L));
+      }
+    }
+    for (int p = 1; p <= 2; ++p) {
+      for (int y = 0; y < out.plane_height(p); ++y) {
+        std::fill_n(out.data(p) + y * out.stride(p), out.plane_width(p), uint8_t{128});
+      }
+    }
+    return {};
+  }
+
+ private:
+  VideoMetadata meta_;
+  DistortionMode mode_;
+};
+
+}  // namespace
+
+FIDELIS_TEST(multi_encode_1_to_5_grading_and_bluray_tail_gating) {
+  SyntheticBluRaySource src(160, 128, 24, DistortionMode::Identical);
+  SyntheticBluRaySource e_id(160, 128, 24, DistortionMode::Identical);
+  SyntheticBluRaySource e_tr(160, 128, 24, DistortionMode::Transparent1Lsb);
+  SyntheticBluRaySource e_dn(160, 128, 24, DistortionMode::DenoisedPlastic);
+  SyntheticBluRaySource e_bad(160, 128, 24, DistortionMode::OneRuinedScene);
+  SyntheticBluRaySource e_sh(160, 128, 24, DistortionMode::OversharpenHack);
+
+  std::vector<std::pair<std::string, IVideoSource*>> list = {
+      {"denoised_plastic", &e_dn},
+      {"one_ruined_scene", &e_bad},
+      {"identical", &e_id},
+      {"oversharpen_hack", &e_sh},
+      {"transparent_grain", &e_tr},
+  };
+
+  GradeOptions opts;
+  opts.backend = ComputeBackendPref::Auto;
+  auto res = grade_encodes(src, list, opts);
+  REQUIRE(res.has_value());
+  REQUIRE(res->frames_evaluated == 24);
+  REQUIRE(res->reports.size() == 5);
+  REQUIRE(res->dominant_regime != fidelis::metrics::GrainRegime::CleanDigital);
+
+  auto find_rep = [&](const std::string& n) -> const EncodeReport& {
+    for (const auto& r : res->reports) if (r.encode_path == n) return r;
+    throw std::runtime_error("Missing report: " + n);
+  };
+
+  const auto& r_id = find_rep("identical");
+  const auto& r_tr = find_rep("transparent_grain");
+  const auto& r_dn = find_rep("denoised_plastic");
+  const auto& r_bad = find_rep("one_ruined_scene");
+  const auto& r_sh = find_rep("oversharpen_hack");
+
+  REQUIRE_NEAR(r_id.transparency_score, 100.0, 1e-6);
+  REQUIRE(r_id.tier == TransparencyTier::ArchivalFlickerTransparent);
+  REQUIRE(res->reports[0].encode_path == "identical");
+
+  REQUIRE(r_tr.transparency_score >= 88.0);
+  REQUIRE(r_tr.transparency_score > r_dn.transparency_score + 10.0);
+  REQUIRE(r_tr.transparency_score > r_sh.transparency_score + 5.0);
+  REQUIRE(r_dn.transparency_score < 78.0);
+  REQUIRE(r_sh.oversharpen_penalty > 5.0);
+
+  // One ruined scene at frames 18..23 must pull down score and appear as worst_windows[0]
+  REQUIRE(r_bad.transparency_score < r_tr.transparency_score);
+  REQUIRE(!r_bad.worst_windows.empty());
+  REQUIRE(r_bad.worst_windows[0].window_score < 85.0);
+}
