@@ -1,4 +1,9 @@
-# Fidelis — Native C++23 Video Transparency Verification Suite
+<p align="center">
+  <img src="assets/fidelis-icon.png" alt="Fidelis Logo" width="160" />
+</p>
+
+<h1 align="center">Fidelis</h1>
+<p align="center"><strong>Native C++23 + AVX2 + Vulkan Compute Video Transparency Verification Suite</strong></p>
 
 **Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film & Blu-ray video encoding workflows. Its flagship v0.1 component grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a scientifically calibrated **`0.00 – 100.00` Transparency Scale**.
 
@@ -17,8 +22,8 @@
 - **Pre-Flight Foolproof Guardrails**:
   - **Auto-Crop with Warning**: Automatically detects letterbox/pillarbox borders when comparing an uncropped source against a cropped encode, verifies spatial alignment (rejecting downscaled mismatches), applies zero-copy cropping, and logs a `[WARN]` notice.
   - **Frame-Sync Offset Detection**: Checks `±2` frame drift across random-access sources and warns/aligns automatically.
-- **1-to-N Single-Pass Pipeline & Vulkan Compute**:
-  - Decodes `source` once, caches source pyramids/features per unique crop, and dispatches embedded SPIR-V compute shaders on discrete Vulkan GPUs (e.g., NVIDIA RTX 4090) with AVX2 CPU fallback.
+- **1-to-N Multi-Threaded CPU + Vulkan GPU Compute Pipeline**:
+  - Decodes `source` once via double-buffered background async decoding, caches source pyramids/features per unique crop, and co-schedules a persistent work-stealing `ThreadPool` (AVX2 `CVVDP` + `GrainTexture`) concurrently with batched `DEVICE_LOCAL` Vulkan 1.3 SPIR-V compute shaders (6-scale `SSIMULACRA2` + mutual-masked `Butteraugli`) on discrete GPUs (e.g., NVIDIA RTX 4090), with full AVX2 CPU fallback.
 - **SDR Production Ready + HDR Hooks Wired**:
   - Full SDR BT.709/BT.601 BT.1886/sRGB support today, with `BT2020_NCL`, SMPTE ST.2084 `PQ_HDR10`, and ARIB STD-B67 `HLG` EOTF hooks already implemented and unit-tested.
 
