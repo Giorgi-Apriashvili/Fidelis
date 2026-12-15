@@ -74,6 +74,7 @@ fidelis info source.avs
 - `--backend <auto|vulkan|cpu>` — Select GPU Vulkan compute or pure CPU AVX2 (default: `auto`).
 - `--decoder <auto|avs|ffmpeg|y4m>` — Select container decoding backend (default: `auto`).
 - `--start <frame>` / `--frames <count>` / `--every <stride>` — Frame window and sampling stride.
+- `--threads <N>` — Worker thread count (default: `0` = all hardware CPU threads).
 - `--crop <x:y:w:h>` — Manual source crop override (default: automatic border detection).
 - `--nits <float>` — SDR studio reference peak white luminance in `cd/m²` (default: `100.0`).
 - `--no-progress` — Disable interactive single-line progress bar.

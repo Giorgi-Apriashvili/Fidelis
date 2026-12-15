@@ -2,8 +2,10 @@
 #include "fidelis_test.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <iostream>
 #include <vector>
 
 using namespace fidelis::core;
@@ -127,4 +129,88 @@ FIDELIS_TEST(multi_encode_1_to_5_grading_and_bluray_tail_gating) {
   REQUIRE(r_bad.transparency_score < r_tr.transparency_score);
   REQUIRE(!r_bad.worst_windows.empty());
   REQUIRE(r_bad.worst_windows[0].window_score < 85.0);
+}
+
+FIDELIS_TEST(parallel_multithreaded_determinism_and_1080p_speed) {
+  // 36 frames spans 3 batches (16 + 16 + 4) to verify carry-over history parity across threads
+  SyntheticBluRaySource src(160, 128, 36, DistortionMode::Identical);
+  SyntheticBluRaySource enc(160, 128, 36, DistortionMode::Transparent1Lsb);
+  std::vector<std::pair<std::string, IVideoSource*>> list = {{"enc", &enc}};
+
+  GradeOptions o1; o1.num_threads = 1; o1.backend = ComputeBackendPref::Auto;
+  GradeOptions o16; o16.num_threads = 16; o16.backend = ComputeBackendPref::Auto;
+  auto r1 = grade_encodes(src, list, o1);
+  auto r16 = grade_encodes(src, list, o16);
+  REQUIRE(r1.has_value() && r16.has_value());
+  REQUIRE_NEAR(r1->reports[0].transparency_score, r16->reports[0].transparency_score, 1e-4);
+  REQUIRE_NEAR(r1->reports[0].cvvdp_jod_mean, r16->reports[0].cvvdp_jod_mean, 1e-4);
+  REQUIRE_NEAR(r1->reports[0].ssimulacra2_mean, r16->reports[0].ssimulacra2_mean, 1e-4);
+  REQUIRE_NEAR(r1->reports[0].temporal_grain_refresh, r16->reports[0].temporal_grain_refresh, 1e-4);
+
+  // Pre-rendered 1920x1080 source/encode measuring steady-state multi-threaded + RTX 4090 throughput
+  class Cached1080pSource final : public IVideoSource {
+   public:
+    Cached1080pSource(int frames, uint8_t bias) {
+      meta_.width = 1920; meta_.height = 1080; meta_.num_frames = frames;
+      meta_.fps_num = 24; meta_.fps_den = 1;
+      meta_.format = PixelFormat::YUV420; meta_.sample_type = SampleType::UInt8;
+      meta_.bit_depth = 8; meta_.matrix = ColorMatrix::BT709;
+      meta_.transfer = ColorTransfer::BT709; meta_.range = ColorRange::Limited;
+      cached_.allocate(1920, 1080, PixelFormat::YUV420, SampleType::UInt8, 8);
+      for (int y = 0; y < 1080; ++y) {
+        auto* row = cached_.data(0) + y * cached_.stride(0);
+        for (int x = 0; x < 1920; ++x) row[x] = static_cast<uint8_t>(40 + ((x + y + bias) % 160));
+      }
+      for (int p = 1; p <= 2; ++p) {
+        for (int y = 0; y < cached_.plane_height(p); ++y) {
+          std::fill_n(cached_.data(p) + y * cached_.stride(p), cached_.plane_width(p), uint8_t{128});
+        }
+      }
+    }
+    const VideoMetadata& metadata() const noexcept override { return meta_; }
+    bool is_random_access() const noexcept override { return true; }
+    std::string backend_description() const override { return "Cached1080p"; }
+    std::expected<void, std::string> read_frame(int, PlanarFrame& out) override {
+      out.allocate(1920, 1080, PixelFormat::YUV420, SampleType::UInt8, 8);
+      for (int p = 0; p < 3; ++p) {
+        std::memcpy(out.data(p), cached_.data(p), out.stride(p) * out.plane_height(p));
+      }
+      return {};
+    }
+   private:
+    VideoMetadata meta_;
+    PlanarFrame cached_;
+  };
+
+  constexpr int kBenchFrames = 64;
+  Cached1080pSource src1080(kBenchFrames, 0);
+  Cached1080pSource enc1080(kBenchFrames, 2);
+  std::vector<std::pair<std::string, IVideoSource*>> list1080 = {{"1080p", &enc1080}};
+  GradeOptions o_fast; o_fast.num_threads = 0; o_fast.backend = ComputeBackendPref::Auto;
+  std::chrono::steady_clock::time_point t_warm{}, t_last{};
+  int warm_frames = 0, last_frames = 0;
+  o_fast.on_progress = [&](int done, int total, double) {
+    const auto now = std::chrono::steady_clock::now();
+    if (warm_frames == 0 && done > 0 && done < total) {
+      t_warm = now;
+      warm_frames = done;
+    }
+    t_last = now;
+    last_frames = done;
+  };
+  const auto t0 = std::chrono::steady_clock::now();
+  auto r1080 = grade_encodes(src1080, list1080, o_fast);
+  const auto t1 = std::chrono::steady_clock::now();
+  const double elapsed = std::chrono::duration<double>(t1 - t0).count();
+  REQUIRE(r1080.has_value());
+  const double total_fps = static_cast<double>(kBenchFrames) / std::max(elapsed, 1e-6);
+  const bool has_steady = (warm_frames > 0 && last_frames > warm_frames);
+  const double steady_sec = has_steady ? std::chrono::duration<double>(t_last - t_warm).count() : elapsed;
+  const double steady_fps = has_steady
+                                ? static_cast<double>(last_frames - warm_frames) / std::max(steady_sec, 1e-6)
+                                : total_fps;
+  std::cout << "  1080p throughput (" << r1080->compute_backend << "): total=" << total_fps
+            << " fps (" << elapsed << "s/" << kBenchFrames << "f), steady-state=" << steady_fps
+            << " fps (" << steady_sec << "s/" << (last_frames - warm_frames) << "f)\n";
+  REQUIRE(steady_fps > 15.0);
 }
