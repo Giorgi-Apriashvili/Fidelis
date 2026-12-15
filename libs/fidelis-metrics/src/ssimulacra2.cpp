@@ -47,13 +47,21 @@ void compute_var_and_sig(const PlaneF& mu, const PlaneF& sq_blur, PlaneF& var, P
   }
 }
 
+inline double hsum256_ps(__m256 v) noexcept {
+  const __m128 lo = _mm256_castps256_ps128(v);
+  const __m128 hi = _mm256_extractf128_ps(v, 1);
+  const __m128 s = _mm_add_ps(lo, hi);
+  const __m128 sh = _mm_movehdup_ps(s);
+  const __m128 s2 = _mm_add_ps(s, sh);
+  return static_cast<double>(_mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(sh, s2))));
+}
+
 }  // namespace
 
-Ssimulacra2SourcePyramid precompute_ssimulacra2_source(const color::Image3F& src_linear_rgb) {
-  Ssimulacra2SourcePyramid pyr;
-  color::Image3F cur_rgb, next_rgb;
-  PlaneF sq, sq_blur, tmp;
-
+void precompute_ssimulacra2_source(const color::Image3F& src_linear_rgb,
+                                   Ssimulacra2SourcePyramid& pyr,
+                                   Ssimulacra2Scratch& sc) {
+  pyr.num_scales = 0;
   const color::Image3F* active = &src_linear_rgb;
   for (int s = 0; s < kSsimu2Scales; ++s) {
     if (active->width() < 8 || active->height() < 8) break;
@@ -63,40 +71,46 @@ Ssimulacra2SourcePyramid precompute_ssimulacra2_source(const color::Image3F& src
     for (int c = 0; c < 3; ++c) {
       st.mu[c].allocate(w, h);
       gaussian_blur_plane(st.xyb.plane(c), w, h, st.xyb.stride(), st.mu[c].data(),
-                          st.mu[c].stride(), tmp, 1.5f);
-      mul_planes(st.xyb.plane(c), st.xyb.plane(c), w, h, st.xyb.stride(), st.xyb.stride(), sq);
-      sq_blur.allocate(w, h);
-      gaussian_blur_plane(sq.data(), w, h, sq.stride(), sq_blur.data(), sq_blur.stride(), tmp, 1.5f);
-      compute_var_and_sig(st.mu[c], sq_blur, st.var[c], st.sig[c]);
+                          st.mu[c].stride(), sc.tmp, 1.5f);
+      mul_planes(st.xyb.plane(c), st.xyb.plane(c), w, h, st.xyb.stride(), st.xyb.stride(), sc.sq2);
+      sc.sq2_blur.allocate(w, h);
+      gaussian_blur_plane(sc.sq2.data(), w, h, sc.sq2.stride(), sc.sq2_blur.data(), sc.sq2_blur.stride(), sc.tmp, 1.5f);
+      compute_var_and_sig(st.mu[c], sc.sq2_blur, st.var[c], st.sig[c]);
     }
     ++pyr.num_scales;
     if (s + 1 < kSsimu2Scales) {
-      downsample_2x_linear(*active, next_rgb);
-      cur_rgb = std::move(next_rgb);
-      active = &cur_rgb;
+      downsample_2x_linear(*active, sc.next_rgb);
+      std::swap(sc.cur_rgb, sc.next_rgb);
+      active = &sc.cur_rgb;
     }
   }
+}
+
+Ssimulacra2SourcePyramid precompute_ssimulacra2_source(const color::Image3F& src_linear_rgb) {
+  Ssimulacra2SourcePyramid pyr;
+  Ssimulacra2Scratch sc;
+  precompute_ssimulacra2_source(src_linear_rgb, pyr, sc);
   return pyr;
 }
 
 Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
-                                       const color::Image3F& enc_linear_rgb) {
+                                       const color::Image3F& enc_linear_rgb,
+                                       Ssimulacra2Scratch& sc) {
   constexpr double kScaleW[kSsimu2Scales] = {0.22, 0.28, 0.22, 0.14, 0.09, 0.05};
   constexpr double kChanW[3] = {0.16, 0.74, 0.10};  // X, Y, B
   constexpr float kC2 = 0.0009f;
   constexpr float kEdgeEps = 0.03f;
 
-  color::Image3F cur_rgb, next_rgb, enc_xyb;
-  PlaneF mu2, sq2, sq2_blur, var2, sig2, prod12, blur12, tmp;
+  const __m256 vc2 = _mm256_set1_ps(kC2), veps = _mm256_set1_ps(kEdgeEps);
+  const __m256 vzero = _mm256_setzero_ps(), vone = _mm256_set1_ps(1.0f);
+  const __m256 vtwo = _mm256_set1_ps(2.0f), vhalf = _mm256_set1_ps(0.5f);
 
-  double total_ssim = 0.0;
-  double total_ring = 0.0;
-  double total_smooth = 0.0;
-  double scale_w_sum = 0.0;
-
+  double total_ssim = 0.0, total_ring = 0.0, total_smooth = 0.0, scale_w_sum = 0.0;
   const color::Image3F* active = &enc_linear_rgb;
+
   for (int s = 0; s < src_pyr.num_scales; ++s) {
     const auto& src_st = src_pyr.scales[s];
+    color::Image3F& enc_xyb = (s == 0) ? sc.scale0_xyb : sc.enc_xyb;
     color::linear_rgb_to_xyb(*active, enc_xyb);
     const int w = enc_xyb.width(), h = enc_xyb.height();
     const double inv_n = 1.0 / (static_cast<double>(w) * h);
@@ -104,16 +118,17 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
     scale_w_sum += sw;
 
     for (int c = 0; c < 3; ++c) {
+      PlaneF& mu2 = (s == 0) ? sc.scale0_mu[c] : sc.mu2;
       mu2.allocate(w, h);
-      gaussian_blur_plane(enc_xyb.plane(c), w, h, enc_xyb.stride(), mu2.data(), mu2.stride(), tmp, 1.5f);
-      mul_planes(enc_xyb.plane(c), enc_xyb.plane(c), w, h, enc_xyb.stride(), enc_xyb.stride(), sq2);
-      sq2_blur.allocate(w, h);
-      gaussian_blur_plane(sq2.data(), w, h, sq2.stride(), sq2_blur.data(), sq2_blur.stride(), tmp, 1.5f);
-      compute_var_and_sig(mu2, sq2_blur, var2, sig2);
+      gaussian_blur_plane(enc_xyb.plane(c), w, h, enc_xyb.stride(), mu2.data(), mu2.stride(), sc.tmp, 1.5f);
+      mul_planes(enc_xyb.plane(c), enc_xyb.plane(c), w, h, enc_xyb.stride(), enc_xyb.stride(), sc.sq2);
+      sc.sq2_blur.allocate(w, h);
+      gaussian_blur_plane(sc.sq2.data(), w, h, sc.sq2.stride(), sc.sq2_blur.data(), sc.sq2_blur.stride(), sc.tmp, 1.5f);
+      compute_var_and_sig(mu2, sc.sq2_blur, sc.var2, sc.sig2);
 
-      mul_planes(src_st.xyb.plane(c), enc_xyb.plane(c), w, h, src_st.xyb.stride(), enc_xyb.stride(), prod12);
-      blur12.allocate(w, h);
-      gaussian_blur_plane(prod12.data(), w, h, prod12.stride(), blur12.data(), blur12.stride(), tmp, 1.5f);
+      mul_planes(src_st.xyb.plane(c), enc_xyb.plane(c), w, h, src_st.xyb.stride(), enc_xyb.stride(), sc.prod12);
+      sc.blur12.allocate(w, h);
+      gaussian_blur_plane(sc.prod12.data(), w, h, sc.prod12.stride(), sc.blur12.data(), sc.blur12.stride(), sc.tmp, 1.5f);
 
       double ssim_l1 = 0.0, ssim_l4 = 0.0;
       double ring_l1 = 0.0, ring_l4 = 0.0;
@@ -123,34 +138,58 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
         const float* m1 = src_st.mu[c].row(y);
         const float* m2 = mu2.row(y);
         const float* v1 = src_st.var[c].row(y);
-        const float* v2 = var2.row(y);
+        const float* v2 = sc.var2.row(y);
         const float* sg1 = src_st.sig[c].row(y);
-        const float* sg2 = sig2.row(y);
-        const float* b12 = blur12.row(y);
+        const float* sg2 = sc.sig2.row(y);
+        const float* b12 = sc.blur12.row(y);
 
-        for (int x = 0; x < w; ++x) {
+        __m256 rs1 = vzero, rs4 = vzero, rr1 = vzero, rr4 = vzero, rm1 = vzero, rm4 = vzero;
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+          const __m256 vm1 = _mm256_load_ps(m1 + x), vm2 = _mm256_load_ps(m2 + x);
+          const __m256 vv1 = _mm256_load_ps(v1 + x), vv2 = _mm256_load_ps(v2 + x);
+          const __m256 vg1 = _mm256_load_ps(sg1 + x), vg2 = _mm256_load_ps(sg2 + x);
+          const __m256 vb12 = _mm256_load_ps(b12 + x);
+          const __m256 dm = _mm256_sub_ps(vm1, vm2);
+          const __m256 vsum = _mm256_add_ps(vv1, vv2);
+          const __m256 cs_lo = _mm256_sub_ps(vzero, _mm256_mul_ps(vg1, vg2));
+          const __m256 s12 = _mm256_min_ps(_mm256_max_ps(_mm256_fnmadd_ps(vm1, vm2, vb12), cs_lo),
+                                           _mm256_mul_ps(vhalf, vsum));
+          const __m256 m_den = _mm256_fmadd_ps(vm1, vm1, _mm256_fmadd_ps(vm2, vm2, vc2));
+          const __m256 sl = _mm256_sub_ps(vone, _mm256_div_ps(_mm256_mul_ps(dm, dm), m_den));
+          const __m256 sc_v = _mm256_div_ps(_mm256_fmadd_ps(vtwo, s12, vc2), _mm256_add_ps(vsum, vc2));
+          const __m256 ds = _mm256_min_ps(_mm256_max_ps(_mm256_fnmadd_ps(sl, sc_v, vone), vzero), vtwo);
+          const __m256 inv_den = _mm256_div_ps(vone, _mm256_add_ps(vg1, veps));
+          const __m256 dr = _mm256_mul_ps(_mm256_max_ps(vzero, _mm256_sub_ps(vg2, vg1)), inv_den);
+          const __m256 dsm = _mm256_mul_ps(_mm256_max_ps(vzero, _mm256_sub_ps(vg1, vg2)), inv_den);
+
+          rs1 = _mm256_add_ps(rs1, ds);
+          const __m256 ds2 = _mm256_mul_ps(ds, ds);
+          rs4 = _mm256_fmadd_ps(ds2, ds2, rs4);
+          rr1 = _mm256_add_ps(rr1, dr);
+          const __m256 dr2 = _mm256_mul_ps(dr, dr);
+          rr4 = _mm256_fmadd_ps(dr2, dr2, rr4);
+          rm1 = _mm256_add_ps(rm1, dsm);
+          const __m256 dm2 = _mm256_mul_ps(dsm, dsm);
+          rm4 = _mm256_fmadd_ps(dm2, dm2, rm4);
+        }
+        ssim_l1 += hsum256_ps(rs1); ssim_l4 += hsum256_ps(rs4);
+        ring_l1 += hsum256_ps(rr1); ring_l4 += hsum256_ps(rr4);
+        smooth_l1 += hsum256_ps(rm1); smooth_l4 += hsum256_ps(rm4);
+
+        for (; x < w; ++x) {
           const float dm = m1[x] - m2[x];
           const float s12 = std::clamp(std::fmaf(-m1[x], m2[x], b12[x]),
-                                       -sg1[x] * sg2[x],
-                                       0.5f * (v1[x] + v2[x]));
+                                       -sg1[x] * sg2[x], 0.5f * (v1[x] + v2[x]));
           const float sl = 1.0f - (dm * dm) / (m1[x] * m1[x] + m2[x] * m2[x] + kC2);
-          const float sc = (2.0f * s12 + kC2) / (v1[x] + v2[x] + kC2);
-          const double d_ssim = std::clamp(1.0 - static_cast<double>(sl * sc), 0.0, 2.0);
+          const float sc_v = (2.0f * s12 + kC2) / (v1[x] + v2[x] + kC2);
+          const double d_ssim = std::clamp(1.0 - static_cast<double>(sl * sc_v), 0.0, 2.0);
           const double denom = static_cast<double>(sg1[x]) + kEdgeEps;
           const double d_ring = std::max(0.0, static_cast<double>(sg2[x] - sg1[x])) / denom;
           const double d_sm = std::max(0.0, static_cast<double>(sg1[x] - sg2[x])) / denom;
-
-          ssim_l1 += d_ssim;
-          const double ds2 = d_ssim * d_ssim;
-          ssim_l4 += ds2 * ds2;
-
-          ring_l1 += d_ring;
-          const double dr2 = d_ring * d_ring;
-          ring_l4 += dr2 * dr2;
-
-          smooth_l1 += d_sm;
-          const double dm2 = d_sm * d_sm;
-          smooth_l4 += dm2 * dm2;
+          ssim_l1 += d_ssim; ssim_l4 += (d_ssim * d_ssim) * (d_ssim * d_ssim);
+          ring_l1 += d_ring; ring_l4 += (d_ring * d_ring) * (d_ring * d_ring);
+          smooth_l1 += d_sm; smooth_l4 += (d_sm * d_sm) * (d_sm * d_sm);
         }
       }
 
@@ -164,9 +203,9 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
     }
 
     if (s + 1 < src_pyr.num_scales) {
-      downsample_2x_linear(*active, next_rgb);
-      cur_rgb = std::move(next_rgb);
-      active = &cur_rgb;
+      downsample_2x_linear(*active, sc.next_rgb);
+      std::swap(sc.cur_rgb, sc.next_rgb);
+      active = &sc.cur_rgb;
     }
   }
 
@@ -175,15 +214,15 @@ Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
   res.ssim_loss = total_ssim * norm;
   res.ringing_artifact = total_ring * norm;
   res.detail_smoothing_loss = total_smooth * norm;
-
   const double d = 1.65 * res.ssim_loss + 0.42 * res.ringing_artifact + 0.52 * res.detail_smoothing_loss;
-  if (d <= 1e-12) {
-    res.score = 100.0;
-  } else {
-    // Smooth psychometric curve calibrated to SSIMULACRA2 transparency anchors (90 flicker, 85 swap)
-    res.score = 100.0 - 118.0 * std::pow(d, 0.62) - 42.0 * d;
-  }
+  res.score = (d <= 1e-12) ? 100.0 : (100.0 - 118.0 * std::pow(d, 0.62) - 42.0 * d);
   return res;
+}
+
+Ssimulacra2Result evaluate_ssimulacra2(const Ssimulacra2SourcePyramid& src_pyr,
+                                       const color::Image3F& enc_linear_rgb) {
+  Ssimulacra2Scratch sc;
+  return evaluate_ssimulacra2(src_pyr, enc_linear_rgb, sc);
 }
 
 }  // namespace fidelis::metrics

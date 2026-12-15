@@ -28,8 +28,22 @@ struct Ssimulacra2SourcePyramid {
   std::array<Ssimulacra2ScaleStats, kSsimu2Scales> scales;
 };
 
+struct Ssimulacra2Scratch {
+  color::Image3F cur_rgb, next_rgb, enc_xyb, scale0_xyb;
+  std::array<PlaneF, 3> scale0_mu;
+  PlaneF mu2, sq2, sq2_blur, var2, sig2, prod12, blur12, tmp;
+};
+
+void precompute_ssimulacra2_source(const color::Image3F& src_linear_rgb,
+                                   Ssimulacra2SourcePyramid& out_pyr,
+                                   Ssimulacra2Scratch& scratch);
+
 [[nodiscard]] Ssimulacra2SourcePyramid precompute_ssimulacra2_source(
     const color::Image3F& src_linear_rgb);
+
+[[nodiscard]] Ssimulacra2Result evaluate_ssimulacra2(
+    const Ssimulacra2SourcePyramid& src_pyr, const color::Image3F& enc_linear_rgb,
+    Ssimulacra2Scratch& scratch);
 
 [[nodiscard]] Ssimulacra2Result evaluate_ssimulacra2(
     const Ssimulacra2SourcePyramid& src_pyr, const color::Image3F& enc_linear_rgb);

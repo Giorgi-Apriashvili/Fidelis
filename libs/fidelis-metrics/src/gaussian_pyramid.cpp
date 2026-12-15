@@ -131,21 +131,36 @@ void gaussian_blur_plane(const float* src, int w, int h, size_t src_stride,
   }
 }
 
+static void downsample_2x_raw(const float* src, int sw, int sh, size_t sstride,
+                              float* dst, int dw, int dh, size_t dstride) {
+  const __m256 v_quarter = _mm256_set1_ps(0.25f);
+  for (int y = 0; y < dh; ++y) {
+    const float* r0 = src + static_cast<size_t>(std::min(2 * y, sh - 1)) * sstride;
+    const float* r1 = src + static_cast<size_t>(std::min(2 * y + 1, sh - 1)) * sstride;
+    float* d = dst + static_cast<size_t>(y) * dstride;
+    int x = 0;
+    for (; x + 8 <= dw && (2 * x + 16) <= sw; x += 8) {
+      const __m256 a0 = _mm256_add_ps(_mm256_loadu_ps(r0 + 2 * x), _mm256_loadu_ps(r1 + 2 * x));
+      const __m256 a1 = _mm256_add_ps(_mm256_loadu_ps(r0 + 2 * x + 8), _mm256_loadu_ps(r1 + 2 * x + 8));
+      const __m256 p = _mm256_hadd_ps(a0, a1);  // [0+1, 2+3, 8+9, 10+11 | 4+5, 6+7, 12+13, 14+15]
+      const __m256 fixed = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(p), 0xD8));
+      _mm256_store_ps(d + x, _mm256_mul_ps(fixed, v_quarter));
+    }
+    for (; x < dw; ++x) {
+      const int x0 = std::min(2 * x, sw - 1);
+      const int x1 = std::min(2 * x + 1, sw - 1);
+      d[x] = 0.25f * (r0[x0] + r0[x1] + r1[x0] + r1[x1]);
+    }
+  }
+}
+
 void downsample_2x_linear(const color::Image3F& src, color::Image3F& dst) {
   const int dw = std::max(1, src.width() / 2);
   const int dh = std::max(1, src.height() / 2);
   dst.allocate(dw, dh);
   for (int c = 0; c < 3; ++c) {
-    for (int y = 0; y < dh; ++y) {
-      const float* r0 = src.row(c, std::min(2 * y, src.height() - 1));
-      const float* r1 = src.row(c, std::min(2 * y + 1, src.height() - 1));
-      float* d = dst.row(c, y);
-      for (int x = 0; x < dw; ++x) {
-        const int x0 = std::min(2 * x, src.width() - 1);
-        const int x1 = std::min(2 * x + 1, src.width() - 1);
-        d[x] = 0.25f * (r0[x0] + r0[x1] + r1[x0] + r1[x1]);
-      }
-    }
+    downsample_2x_raw(src.plane(c), src.width(), src.height(), src.stride(),
+                      dst.plane(c), dw, dh, dst.stride());
   }
 }
 
@@ -153,16 +168,8 @@ void downsample_2x_plane(const PlaneF& src, PlaneF& dst) {
   const int dw = std::max(1, src.width() / 2);
   const int dh = std::max(1, src.height() / 2);
   dst.allocate(dw, dh);
-  for (int y = 0; y < dh; ++y) {
-    const float* r0 = src.row(std::min(2 * y, src.height() - 1));
-    const float* r1 = src.row(std::min(2 * y + 1, src.height() - 1));
-    float* d = dst.row(y);
-    for (int x = 0; x < dw; ++x) {
-      const int x0 = std::min(2 * x, src.width() - 1);
-      const int x1 = std::min(2 * x + 1, src.width() - 1);
-      d[x] = 0.25f * (r0[x0] + r0[x1] + r1[x0] + r1[x1]);
-    }
-  }
+  downsample_2x_raw(src.data(), src.width(), src.height(), src.stride(),
+                    dst.data(), dw, dh, dst.stride());
 }
 
 void upsample_2x_plane(const PlaneF& src, int dst_w, int dst_h, PlaneF& dst) {
