@@ -25,3 +25,7 @@ add_test(NAME test_grain_texture COMMAND test_grain_texture)
 add_executable(test_cvvdp_butteraugli test_cvvdp_and_butteraugli.cpp)
 target_link_libraries(test_cvvdp_butteraugli PRIVATE fidelis-metrics)
 add_test(NAME test_cvvdp_butteraugli COMMAND test_cvvdp_butteraugli)
+
+add_executable(test_vulkan_compute test_vulkan_compute.cpp)
+target_link_libraries(test_vulkan_compute PRIVATE fidelis-compute)
+add_test(NAME test_vulkan_compute COMMAND test_vulkan_compute)

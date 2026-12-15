@@ -1,0 +1,78 @@
+#include "fidelis/compute/vulkan_engine.hpp"
+#include "fidelis_test.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+
+using namespace fidelis::color;
+using namespace fidelis::compute;
+
+namespace {
+
+Image3F make_rgb(int w, int h, float offset = 0.0f) {
+  Image3F img;
+  img.allocate(w, h);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      float fx = static_cast<float>(x) / w;
+      float fy = static_cast<float>(y) / h;
+      img.row(0, y)[x] = std::clamp(0.15f + 0.65f * fx + offset, 0.0f, 1.0f);
+      img.row(1, y)[x] = std::clamp(0.20f + 0.55f * fy + offset * 0.5f, 0.0f, 1.0f);
+      img.row(2, y)[x] = std::clamp(0.30f + 0.40f * (1.0f - fx), 0.0f, 1.0f);
+    }
+  }
+  return img;
+}
+
+}  // namespace
+
+FIDELIS_TEST(vulkan_rtx4090_xyb_and_tile_reduction_cpu_parity) {
+  auto vk = VulkanComputeEngine::try_create();
+  REQUIRE(vk != nullptr && vk->is_available());
+  std::cout << "  Vulkan GPU active: " << vk->device_name() << "\n";
+
+  auto src = make_rgb(160, 120, 0.0f);
+  auto enc = make_rgb(160, 120, 0.04f);
+
+  // 1. Verify GPU XYB vs CPU AVX2 XYB parity
+  Image3F cpu_xyb, gpu_xyb, enc_xyb;
+  linear_rgb_to_xyb(src, cpu_xyb);
+  linear_rgb_to_xyb(enc, enc_xyb);
+  REQUIRE(vk->linear_rgb_to_xyb_gpu(src, gpu_xyb));
+
+  for (int c = 0; c < 3; ++c) {
+    for (int y = 0; y < 120; ++y) {
+      for (int x = 0; x < 160; ++x) {
+        REQUIRE_NEAR(gpu_xyb.row(c, y)[x], cpu_xyb.row(c, y)[x], 1e-3);
+      }
+    }
+  }
+
+  // 2. Verify resident source dispatch against identical & distorted encodes
+  REQUIRE(vk->upload_source_linear_rgb(src));
+  auto r_id = vk->evaluate_encode_against_resident_source(src);
+  REQUIRE(r_id.has_value());
+  REQUIRE_NEAR(r_id->xyb_l1_mean, 0.0, 1e-5);
+  REQUIRE_NEAR(r_id->peak_tile_rms, 0.0, 1e-5);
+  REQUIRE_NEAR(r_id->y_var_retention, 1.0, 1e-4);
+
+  auto r_dist = vk->evaluate_encode_against_resident_source(enc);
+  REQUIRE(r_dist.has_value());
+
+  // Compute exact CPU reference L1/L4
+  double cpu_l1 = 0.0, cpu_l4 = 0.0;
+  for (int y = 0; y < 120; ++y) {
+    for (int x = 0; x < 160; ++x) {
+      double d = 0.16 * std::fabs(cpu_xyb.row(0, y)[x] - enc_xyb.row(0, y)[x]) +
+                 0.74 * std::fabs(cpu_xyb.row(1, y)[x] - enc_xyb.row(1, y)[x]) +
+                 0.10 * std::fabs(cpu_xyb.row(2, y)[x] - enc_xyb.row(2, y)[x]);
+      cpu_l1 += d;
+      cpu_l4 += d * d * d * d;
+    }
+  }
+  const double inv_n = 1.0 / (160.0 * 120.0);
+  REQUIRE_NEAR(r_dist->xyb_l1_mean, cpu_l1 * inv_n, 1e-3);
+  REQUIRE_NEAR(r_dist->xyb_l4_norm, std::pow(cpu_l4 * inv_n, 0.25), 1e-3);
+  REQUIRE(r_dist->peak_tile_rms > 0.1);
+}
