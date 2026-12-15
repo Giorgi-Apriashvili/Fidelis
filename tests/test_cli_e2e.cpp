@@ -124,8 +124,28 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
     lbuf << lfs.rdbuf();
     std::string log_txt = lbuf.str();
     REQUIRE(log_txt.find("Fidelis v0.1.0 | Source: source.avs") != std::string::npos);
+    REQUIRE(log_txt.find("Date: ") != std::string::npos);
     REQUIRE(log_txt.find("Worst Scene Windows (Diagnostic Breakdown):") != std::string::npos);
     REQUIRE(log_txt.find("enc_high.mkv") != std::string::npos);
+    for (char ch : log_txt) REQUIRE(static_cast<unsigned char>(ch) < 128);
+  }
+
+  // 2b. Verify running --log again appends to the existing source_fidelis_check.log rather than overwriting
+  std::string append_cmd = "\"" + cli.string() + "\" check \"" + src_avs.string() + "\" \"" +
+                           enc_hi.string() + "\" --log --no-progress";
+  auto [rc_app, out_app] = run_cmd_capture(append_cmd);
+  REQUIRE(rc_app == 0);
+  REQUIRE(out_app.find("Log report appended to:") != std::string::npos);
+  {
+    std::ifstream lfs(default_log);
+    std::stringstream lbuf;
+    lbuf << lfs.rdbuf();
+    std::string log_txt = lbuf.str();
+    size_t first = log_txt.find("Fidelis v0.1.0 | Source: source.avs");
+    REQUIRE(first != std::string::npos);
+    size_t second = log_txt.find("Fidelis v0.1.0 | Source: source.avs", first + 1);
+    REQUIRE(second != std::string::npos);
+    REQUIRE(log_txt.find("enc_low.mkv") != std::string::npos);  // Preserved from first run
     for (char ch : log_txt) REQUIRE(static_cast<unsigned char>(ch) < 128);
   }
 

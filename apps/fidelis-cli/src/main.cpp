@@ -5,6 +5,8 @@
 #include "fidelis/io/video_source.hpp"
 #include "fidelis/metrics/grain_texture.hpp"
 
+#include <chrono>
+#include <ctime>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -75,6 +77,19 @@ int run_info(const cli::ParsedArgs& args) {
   return 0;
 }
 
+std::string current_local_timestamp() {
+  const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm tm_local{};
+#ifdef _WIN32
+  localtime_s(&tm_local, &now);
+#else
+  localtime_r(&now, &tm_local);
+#endif
+  return std::format("{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}",
+                     tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday,
+                     tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec);
+}
+
 std::string format_human_report(const std::filesystem::path& source_path,
                                 const grading::GradeSessionResult& res) {
   std::ostringstream o;
@@ -86,6 +101,7 @@ std::string format_human_report(const std::filesystem::path& source_path,
   o << std::format("Compute: {} | Content Profile: {} | Evaluated: {} frames\n",
                    res.compute_backend, metrics::grain_regime_name(res.dominant_regime),
                    res.frames_evaluated);
+  o << std::format("Date: {}\n", current_local_timestamp());
   o << "=====================================================================================\n";
 
   for (const auto& r : res.reports) {
@@ -148,16 +164,19 @@ int run_check(cli::ParsedArgs& args) {
 
   if (args.write_log) {
     const auto log_path = cli::resolve_log_path(args);
+    std::error_code ec;
     if (log_path.has_parent_path()) {
-      std::error_code ec;
       std::filesystem::create_directories(log_path.parent_path(), ec);
     }
-    std::ofstream ofs(log_path);
-    if (!ofs || !(ofs << report_text)) {
+    const bool had_content =
+        std::filesystem::exists(log_path, ec) && !ec && std::filesystem::file_size(log_path, ec) > 0 && !ec;
+    std::ofstream ofs(log_path, std::ios::out | std::ios::app);
+    if (!ofs || (had_content && !(ofs << "\n")) || !(ofs << report_text)) {
       std::cerr << "[ERROR] Failed to write log report: " << log_path.string() << "\n";
       return 1;
     }
-    std::cout << "\nLog report written to: " << log_path.string() << "\n";
+    std::cout << (had_content ? "\nLog report appended to: " : "\nLog report written to: ")
+              << log_path.string() << "\n";
   }
 
   if (args.json_out.has_value()) {

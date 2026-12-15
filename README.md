@@ -71,7 +71,7 @@ fidelis info source.avs
 
 ### CLI Options
 - `--json <file>` — Export ranked scores, sub-metrics, warnings, and worst-scene timestamps (`HH:MM:SS.mmm`) to JSON.
-- `--log [file]` — Write the human-readable report to `<source>_fidelis_check.log` in the source directory (or to `<file>` / `<dir>` when specified).
+- `--log [file]` — Write the human-readable report to `<source>_fidelis_check.log` in the source directory (or to `<file>` / `<dir>` when specified); appends if the log file already exists.
 - `--backend <auto|vulkan|cpu>` — Select GPU Vulkan compute or pure CPU AVX2 (default: `auto`).
 - `--decoder <auto|avs|ffmpeg|y4m>` — Select container decoding backend (default: `auto`).
 - `--start <frame>` / `--frames <count>` / `--every <stride>` — Frame window and sampling stride.
