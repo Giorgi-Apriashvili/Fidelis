@@ -1,0 +1,56 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InRgb { float rgb[]; };
+layout(std430, binding = 1) writeonly buffer OutJnd { float jnd[]; };
+layout(std430, binding = 2) writeonly buffer OutNits { float nits[]; };
+
+layout(push_constant) uniform Push {
+  uint count;
+  uint rgb_off;
+  uint jnd_off;
+  uint nits_off;
+  float nit_scale;
+  float black_nits;
+} pc;
+
+float to_sdr_nits(float c, float lw, float b_off, float inv_1b) {
+  float v = (c > 0.0) ? pow(c, 1.0 / 2.4) : 0.0;
+  return lw * pow((v + b_off) * inv_1b, 2.4);
+}
+
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (idx >= pc.count) return;
+
+  uint n = pc.count;
+  float r_lin = rgb[pc.rgb_off + idx];
+  float g_lin = rgb[pc.rgb_off + n + idx];
+  float b_lin = rgb[pc.rgb_off + 2u * n + idx];
+
+  float rn, gn, bn;
+  if (pc.nit_scale < 0.0) {
+    float sc = -pc.nit_scale;
+    rn = max(0.0, r_lin) * sc + pc.black_nits;
+    gn = max(0.0, g_lin) * sc + pc.black_nits;
+    bn = max(0.0, b_lin) * sc + pc.black_nits;
+  } else {
+    float lw = max(pc.nit_scale, 1.0);
+    float lb = clamp(pc.black_nits, 1e-4, 0.2 * lw);
+    float rb = pow(lb / lw, 1.0 / 2.4);
+    float b_off = rb / max(1.0 - rb, 1e-4);
+    float inv_1b = 1.0 / (1.0 + b_off);
+    rn = to_sdr_nits(r_lin, lw, b_off, inv_1b);
+    gn = to_sdr_nits(g_lin, lw, b_off, inv_1b);
+    bn = to_sdr_nits(b_lin, lw, b_off, inv_1b);
+  }
+
+  float L = max(0.2126 * rn + 0.7152 * gn + 0.0722 * bn, 0.02);
+  float us = sqrt(L) + 0.55;
+
+  jnd[pc.jnd_off + idx] = (2.0 / 0.0155) * (log(us) + 0.55 / us) - 183.14;
+  float inv_c = 1.0 / (L + 6.50);
+  jnd[pc.jnd_off + n + idx] = 24.0 * (rn - gn) * inv_c;
+  jnd[pc.jnd_off + 2u * n + idx] = 16.0 * (0.5 * (rn + gn) - bn) * inv_c;
+  nits[pc.nits_off + idx] = L;
+}

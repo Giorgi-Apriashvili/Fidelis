@@ -1,0 +1,262 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer JRaw { float jraw[]; };
+layout(std430, binding = 1) readonly buffer LNits { float lnits[]; };
+layout(std430, binding = 2) buffer JS0 { float js0[]; };
+layout(std430, binding = 3) buffer JS1 { float js1[]; };
+layout(std430, binding = 4) readonly buffer JS2 { float js2[]; };
+layout(std430, binding = 5) readonly buffer JS3 { float js3[]; };
+layout(std430, binding = 6) writeonly buffer OutTiles { float out_tiles[]; };
+
+layout(push_constant) uniform Push {
+  uint w0, h0, w1, h1;
+  uint w2, h2, w3, h3;
+  uint num_scales, tiles_x, tile_out_off, pad0;
+} pc;
+
+shared float s_l3[16];
+shared float s_c3[16];
+shared float s_rough[16];
+shared float s_edge[16];
+shared float s_ccnt[16];
+shared float s_nits[256];
+shared float s_jndl[256];
+shared float s_pcnt[256];
+
+vec4 fetch_cell(uint ch_stride, uint cx_n, uint c, int x, int y) {
+  uint base = (c * ch_stride + uint(y) * cx_n + uint(x)) * 4u;
+  return vec4(js0[base + 0u], js0[base + 1u], js0[base + 2u], js0[base + 3u]);
+}
+
+vec3 eval_ribbon(uint ch_stride, int cx_n, int cy_n, uint c, int x, int y, int txv, int tyv) {
+  vec4 c0 = fetch_cell(ch_stride, uint(cx_n), c, x, y);
+  if (c0.x < 0.68) return vec3(0.0);
+  float j0 = c0.y;
+  float fsum = c0.x;
+  float jsum = j0;
+  float gsum = c0.z;
+  int valid = 1;
+  const int ks[4] = int[4](-2, -1, 1, 2);
+  for (int i = 0; i < 4; ++i) {
+    int rx = x + txv * ks[i];
+    int ry = y + tyv * ks[i];
+    if (rx >= 0 && rx < cx_n && ry >= 0 && ry < cy_n) {
+      vec4 ck = fetch_cell(ch_stride, uint(cx_n), c, rx, ry);
+      if (ck.x >= 0.68 && abs(ck.y - j0) < 0.42) {
+        fsum += ck.x;
+        jsum += ck.y;
+        gsum += ck.z;
+        ++valid;
+      }
+    }
+  }
+  if (valid < 4) return vec3(0.0);
+  float inv_v = 1.0 / float(valid);
+  return vec3(fsum * 0.20, jsum * inv_v, gsum * inv_v);
+}
+
+vec2 march_ribbon(uint ch_stride, int cx_n, int cy_n, uint c, int x0, int y0,
+                  float rj0, float rg0, int ux, int uy, int txv, int tyv, float pxs) {
+  float max_step = (c == 0u) ? 20.0 : 10.0;
+  for (int d = 1; d <= 48; ++d) {
+    int nx = x0 + ux * d;
+    int ny = y0 + uy * d;
+    if (nx < 0 || nx >= cx_n || ny < 0 || ny >= cy_n) break;
+    vec4 cn = fetch_cell(ch_stride, uint(cx_n), c, nx, ny);
+    if (cn.w > max_step || abs(cn.y - rj0) > max_step) break;
+    if (c > 0u && fetch_cell(ch_stride, uint(cx_n), 0u, nx, ny).w > 5.0) break;
+    vec3 r = eval_ribbon(ch_stride, cx_n, cy_n, c, nx, ny, txv, tyv);
+    if (r.x >= 0.55) {
+      float dj = r.y - rj0;
+      float adj = abs(dj);
+      if (adj < 0.55) continue;
+      float exc = adj - 1.35 * (float(d) * pxs) * 0.5 * (rg0 + r.z);
+      if (exc <= 0.50 || adj > 19.0) return vec2(0.0);
+      return vec2((dj > 0.0) ? 1.0 : -1.0, r.x * pow(exc, 0.78));
+    }
+  }
+  return vec2(0.0);
+}
+
+float eval_cell_staircase(uint ch_stride, int cx_n, int cy_n, uint c, int cx, int cy) {
+  if (fetch_cell(ch_stride, uint(cx_n), c, cx, cy).x < 0.68) return 0.0;
+  const int uxs[4] = int[4](1, 0, 1, -1);
+  const int uys[4] = int[4](0, 1, 1, 1);
+  const int txs[4] = int[4](0, 1, -1, 1);
+  const int tys[4] = int[4](1, 0, 1, 1);
+  const float pxs[4] = float[4](4.0, 4.0, 5.6568542, 5.6568542);
+  float best = 0.0;
+  for (int di = 0; di < 4; ++di) {
+    vec3 r0 = eval_ribbon(ch_stride, cx_n, cy_n, c, cx, cy, txs[di], tys[di]);
+    if (r0.x < 0.55) continue;
+    vec2 mp = march_ribbon(ch_stride, cx_n, cy_n, c, cx, cy, r0.y, r0.z,
+                           uxs[di], uys[di], txs[di], tys[di], pxs[di]);
+    if (mp.x == 0.0) continue;
+    vec2 mm = march_ribbon(ch_stride, cx_n, cy_n, c, cx, cy, r0.y, r0.z,
+                           -uxs[di], -uys[di], txs[di], tys[di], pxs[di]);
+    if (mm.x * mp.x < 0.0) {
+      best = max(best, r0.x * sqrt(mp.y * mm.y));
+    }
+  }
+  return best;
+}
+
+float safe_cbrt(float v) {
+  return (v > 1e-30) ? pow(v, 1.0 / 3.0) : 0.0;
+}
+
+void main() {
+  uint w = pc.w0;
+  uint h = pc.h0;
+  uint cx_n = w / 4u;
+  uint cy_n = h / 4u;
+  uint ch_stride = cx_n * cy_n;
+
+  if (pc.num_scales == 0u) {
+    // Pass 0: 4x4 cell raw baldness, internal slope & non-edge roughness
+    uint cx = gl_GlobalInvocationID.x;
+    uint cy = gl_GlobalInvocationID.y;
+    if (cx >= cx_n || cy >= cy_n || cx_n < 3u || cy_n < 3u) return;
+
+    uint n_px = w * h;
+    int max_x = max(1, int(w) - 2);
+    int max_y = max(1, int(h) - 2);
+    uint cidx = cy * cx_n + cx;
+
+    for (uint c = 0u; c < 3u; ++c) {
+      uint poff = c * n_px;
+      int bald = 0;
+      float sj = 0.0, sg = 0.0, sall = 0.0, maxd = 0.0, rough = 0.0;
+      for (int dy = 0; dy < 4; ++dy) {
+        int y = clamp(int(cy) * 4 + dy, 1, max_y);
+        uint r0 = uint(y) * w;
+        uint rm = uint(y - 1) * w;
+        uint rp = uint(y + 1) * w;
+        for (int dx = 0; dx < 4; ++dx) {
+          int x = clamp(int(cx) * 4 + dx, 1, max_x);
+          uint ux = uint(x);
+          float jc = jraw[poff + r0 + ux];
+          float xp = jraw[poff + r0 + ux + 1u];
+          float xm = jraw[poff + r0 + ux - 1u];
+          float yp = jraw[poff + rp + ux];
+          float ym = jraw[poff + rm + ux];
+          sall += jc;
+          float gx = 0.5 * abs(xp - xm);
+          float gy = 0.5 * abs(yp - ym);
+          float g = sqrt(gx * gx + gy * gy);
+          float md = max(max(abs(xp - jc), abs(xm - jc)), max(abs(yp - jc), abs(ym - jc)));
+          maxd = max(maxd, md);
+          bool is_bald = (md < 0.36);
+          if (c == 0u) {
+            rough += min(md, 4.0);
+          } else if (is_bald) {
+            float lc = jraw[r0 + ux];
+            float mdl = max(max(abs(jraw[r0 + ux + 1u] - lc), abs(jraw[r0 + ux - 1u] - lc)),
+                            max(abs(jraw[rp + ux] - lc), abs(jraw[rm + ux] - lc)));
+            is_bald = (mdl < 1.20);
+          }
+          if (is_bald) {
+            ++bald;
+            sj += jc;
+            sg += g;
+          }
+        }
+      }
+      uint dst = (c * ch_stride + cidx) * 4u;
+      if (bald >= 11) {
+        float inv_b = 1.0 / float(bald);
+        js0[dst + 0u] = float(bald) * (1.0 / 16.0);
+        js0[dst + 1u] = sj * inv_b;
+        js0[dst + 2u] = sg * inv_b;
+      } else {
+        js0[dst + 0u] = 0.0;
+        js0[dst + 1u] = sall * (1.0 / 16.0);
+        js0[dst + 2u] = maxd;
+      }
+      js0[dst + 3u] = maxd;
+      if (c == 0u) js1[cidx] = rough * (1.0 / 16.0);
+    }
+    return;
+  }
+
+  // Pass 1: 4-Direction 3-Ribbon (20x4 px) Macro-Tile Reduction
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint lid = ly * 16u + lx;
+  uint mtx = gl_WorkGroupID.x;
+  uint mty = gl_WorkGroupID.y;
+
+  if (lid < 16u) {
+    uint sx = lid & 3u;
+    uint sy = lid >> 2u;
+    uint cx = mtx * 4u + sx;
+    uint cy = mty * 4u + sy;
+    float l3 = 0.0, c3 = 0.0, rgh = 0.0, edg = 0.0, cc = 0.0;
+    if (cx_n >= 3u && cy_n >= 3u && cx < cx_n && cy < cy_n) {
+      float bl = eval_cell_staircase(ch_stride, int(cx_n), int(cy_n), 0u, int(cx), int(cy));
+      float brg = eval_cell_staircase(ch_stride, int(cx_n), int(cy_n), 1u, int(cx), int(cy));
+      float bby = eval_cell_staircase(ch_stride, int(cx_n), int(cy_n), 2u, int(cx), int(cy));
+      float bc = sqrt(brg * brg + bby * bby);
+      l3 = bl * bl * bl;
+      c3 = bc * bc * bc;
+      uint cidx = cy * cx_n + cx;
+      rgh = js1[cidx];
+      edg = js0[cidx * 4u + 3u];
+      cc = 1.0;
+    }
+    s_l3[lid] = l3;
+    s_c3[lid] = c3;
+    s_rough[lid] = rgh;
+    s_edge[lid] = edg;
+    s_ccnt[lid] = cc;
+  }
+
+  uint px = mtx * 16u + lx;
+  uint py = mty * 16u + ly;
+  float ni = 0.0, jl = 0.0, pc_v = 0.0;
+  if (px < w && py < h) {
+    uint idx = py * w + px;
+    ni = lnits[idx];
+    jl = jraw[idx];
+    pc_v = 1.0;
+  }
+  s_nits[lid] = ni;
+  s_jndl[lid] = jl;
+  s_pcnt[lid] = pc_v;
+  barrier();
+
+  for (uint off = 8u; off > 0u; off >>= 1u) {
+    if (lid < off) {
+      s_l3[lid] += s_l3[lid + off];
+      s_c3[lid] += s_c3[lid + off];
+      s_rough[lid] += s_rough[lid + off];
+      s_edge[lid] = max(s_edge[lid], s_edge[lid + off]);
+      s_ccnt[lid] += s_ccnt[lid + off];
+    }
+    barrier();
+  }
+
+  for (uint off = 128u; off > 0u; off >>= 1u) {
+    if (lid < off) {
+      s_nits[lid] += s_nits[lid + off];
+      s_jndl[lid] += s_jndl[lid + off];
+      s_pcnt[lid] += s_pcnt[lid + off];
+    }
+    barrier();
+  }
+
+  if (lid == 0u) {
+    uint base = pc.tile_out_off + (mty * pc.tiles_x + mtx) * 8u;
+    float inv_c = (s_ccnt[0] > 0.5) ? (1.0 / s_ccnt[0]) : 0.0;
+    float inv_p = (s_pcnt[0] > 0.5) ? (1.0 / s_pcnt[0]) : 0.0;
+    out_tiles[base + 0u] = (s_ccnt[0] > 0.5) ? (1.85 * safe_cbrt(s_l3[0] * inv_c)) : 0.0;
+    out_tiles[base + 1u] = (s_ccnt[0] > 0.5) ? (1.85 * safe_cbrt(s_c3[0] * inv_c)) : 0.0;
+    out_tiles[base + 2u] = s_rough[0] * inv_c;
+    out_tiles[base + 3u] = s_nits[0] * inv_p;
+    out_tiles[base + 4u] = s_jndl[0] * inv_p;
+    out_tiles[base + 5u] = s_edge[0];
+    out_tiles[base + 6u] = 0.0;
+    out_tiles[base + 7u] = 0.0;
+  }
+}
