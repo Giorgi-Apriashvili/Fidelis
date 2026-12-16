@@ -248,20 +248,28 @@ void recompute_grain_score(GrainFrameResult& res) noexcept {
                                 : 0.0;
   auto dev_pen = [](double r, double loss_w, double gain_w) {
     if (r < 1.0) return (1.0 - r) * loss_w;
-    if (r > 1.03) return (r - 1.03) * gain_w;
+    if (r > 1.02) return (r - 1.02) * gain_w;
     return 0.0;
   };
   double penalty = 0.0;
   if (res.regime != GrainRegime::CleanDigital) {
-    penalty += dev_pen(res.fine_retention, 32.0, 22.0);
-    penalty += dev_pen(res.medium_retention, 38.0, 22.0);
-    penalty += dev_pen(res.coarse_retention, 18.0, 14.0);
-    penalty += dev_pen(res.shadow_grain_retention, 42.0, 14.0);
-    if (res.p5_tile_retention < 0.90) penalty += (0.90 - res.p5_tile_retention) * 55.0;
-    if (res.temporal_refresh_ratio < 0.85) penalty += (0.85 - res.temporal_refresh_ratio) * 45.0;
+    penalty += dev_pen(res.fine_retention, 36.0, 24.0);
+    penalty += dev_pen(res.medium_retention, 42.0, 24.0);
+    penalty += dev_pen(res.coarse_retention, 20.0, 15.0);
+    penalty += dev_pen(res.shadow_grain_retention, 48.0, 16.0);
+    if (res.p5_tile_retention < 0.98) {
+      const double mild = std::min(0.98 - res.p5_tile_retention, 0.08) * 18.0;
+      const double deep = std::max(0.0, 0.90 - res.p5_tile_retention) * 55.0;
+      penalty += mild + deep;
+    }
+    if (res.temporal_refresh_ratio < 0.96) {
+      const double mild = std::min(0.96 - res.temporal_refresh_ratio, 0.11) * 15.0;
+      const double deep = std::max(0.0, 0.85 - res.temporal_refresh_ratio) * 45.0;
+      penalty += mild + deep;
+    }
   } else {
-    penalty += dev_pen(res.fine_retention, 12.0, 28.0);
-    penalty += dev_pen(res.medium_retention, 15.0, 25.0);
+    penalty += dev_pen(res.fine_retention, 14.0, 30.0);
+    penalty += dev_pen(res.medium_retention, 18.0, 26.0);
   }
   penalty += res.oversharpen_penalty;
   res.grain_score = std::clamp(100.0 - penalty, 0.0, 100.0);

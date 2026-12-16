@@ -177,9 +177,10 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
   double s_hi = extract_score_for_encode(js, "enc_high.mkv");
   double s_mid = extract_score_for_encode(js, "enc_mid.mkv");
   double s_lo = extract_score_for_encode(js, "enc_low.mkv");
-  REQUIRE(s_hi > 85.0);
-  REQUIRE(s_hi > s_mid + 3.0);
-  REQUIRE(s_mid > s_lo + 5.0);
+  REQUIRE(s_hi > 93.0);
+  REQUIRE(s_hi > s_mid + 12.0);
+  REQUIRE(s_mid > s_lo + 15.0);
+  REQUIRE(s_lo < 50.0);
 
   // 3. Test uncropped letterboxed source.mkv vs cropped enc_high.mkv (auto-crop warning + custom --log path!)
   const fs::path custom_log = dir / "logs" / "custom_check.log";
@@ -208,7 +209,7 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
     buf2 << ifs2.rdbuf();
     s_hi_auto = extract_score_for_encode(buf2.str(), "enc_high.mkv");
   }
-  REQUIRE_NEAR(s_hi_auto, s_hi, 1.5);
+  REQUIRE_NEAR(s_hi_auto, s_hi, 2.0);
 
   // 4. Verify explicit --decoder ffmpeg MKV grading works end-to-end across batches
   std::string ff_cmd = "\"" + cli.string() + "\" check \"" + src_mkv.string() + "\" \"" +

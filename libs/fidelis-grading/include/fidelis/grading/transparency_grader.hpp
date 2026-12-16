@@ -17,8 +17,10 @@ namespace fidelis::grading {
 enum class ComputeBackendPref : uint8_t { Auto, Vulkan, Cpu };
 
 enum class TransparencyTier : uint8_t {
-  ArchivalFlickerTransparent,
+  ReferenceMaster,
+  ArchivalTransparent,
   VisuallyTransparent,
+  PlaybackTransparent,
   NearTransparent,
   PerceptibleLoss,
   Degraded
@@ -26,8 +28,10 @@ enum class TransparencyTier : uint8_t {
 
 [[nodiscard]] inline const char* transparency_tier_name(TransparencyTier t) noexcept {
   switch (t) {
-    case TransparencyTier::ArchivalFlickerTransparent: return "Archival / Flicker Transparent";
+    case TransparencyTier::ReferenceMaster: return "Reference / Master";
+    case TransparencyTier::ArchivalTransparent: return "Archival Transparent";
     case TransparencyTier::VisuallyTransparent: return "Visually Transparent";
+    case TransparencyTier::PlaybackTransparent: return "Playback Transparent";
     case TransparencyTier::NearTransparent: return "Near-Transparent";
     case TransparencyTier::PerceptibleLoss: return "Perceptible Loss";
     case TransparencyTier::Degraded: return "Degraded / Non-Transparent";
@@ -46,7 +50,7 @@ struct WorstSceneWindow {
 struct EncodeReport {
   std::string encode_path;
   double transparency_score = 100.0;
-  TransparencyTier tier = TransparencyTier::ArchivalFlickerTransparent;
+  TransparencyTier tier = TransparencyTier::ReferenceMaster;
 
   double cvvdp_jod_mean = 10.0;
   double cvvdp_jod_p5 = 10.0;

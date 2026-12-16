@@ -36,25 +36,30 @@ double piecewise_lerp(double x, const std::vector<std::pair<double, double>>& pt
 
 double map_cvvdp_grade(double jod) {
   static const std::vector<std::pair<double, double>> kPts = {
-      {5.0, 0.0}, {8.0, 45.0}, {9.0, 70.0}, {9.5, 85.0}, {9.85, 95.0}, {10.0, 100.0}};
+      {7.50, 0.0}, {9.10, 38.0}, {9.50, 64.0}, {9.70, 80.0},
+      {9.80, 88.5}, {9.88, 94.0}, {9.94, 97.5}, {10.0, 100.0}};
   return piecewise_lerp(jod, kPts);
 }
 
 double map_ssimu2_grade(double s) {
   static const std::vector<std::pair<double, double>> kPts = {
-      {0.0, 0.0}, {50.0, 45.0}, {72.0, 70.0}, {84.0, 85.0}, {90.0, 95.0}, {100.0, 100.0}};
+      {0.0, 0.0}, {55.0, 40.0}, {76.0, 68.0}, {85.0, 82.0},
+      {89.0, 88.0}, {93.0, 93.0}, {96.5, 97.0}, {100.0, 100.0}};
   return piecewise_lerp(s, kPts);
 }
 
 double map_peak_grade(double peak) {
   static const std::vector<std::pair<double, double>> kPts = {
-      {0.0, 100.0}, {0.8, 96.0}, {1.25, 88.0}, {2.0, 72.0}, {3.5, 45.0}, {6.0, 0.0}};
+      {0.00, 100.0}, {0.12, 97.5}, {0.28, 93.0}, {0.50, 85.0},
+      {0.90, 68.0}, {1.80, 40.0}, {4.00, 0.0}};
   return piecewise_lerp(peak, kPts);
 }
 
 TransparencyTier classify_tier(double score) noexcept {
-  if (score >= 95.0) return TransparencyTier::ArchivalFlickerTransparent;
-  if (score >= 85.0) return TransparencyTier::VisuallyTransparent;
+  if (score >= 97.0) return TransparencyTier::ReferenceMaster;
+  if (score >= 93.0) return TransparencyTier::ArchivalTransparent;
+  if (score >= 88.0) return TransparencyTier::VisuallyTransparent;
+  if (score >= 82.0) return TransparencyTier::PlaybackTransparent;
   if (score >= 70.0) return TransparencyTier::NearTransparent;
   if (score >= 50.0) return TransparencyTier::PerceptibleLoss;
   return TransparencyTier::Degraded;
@@ -93,7 +98,7 @@ struct FrameSample {
   bool zero_dist = false;
 };
 
-std::string diagnose_window(const std::vector<FrameSample>& fs, size_t lo, size_t hi) {
+std::string diagnose_window(const std::vector<FrameSample>& fs, size_t lo, size_t hi, double win_score) {
   double sh = 0, bald = 0, tr = 0, fl = 0, rg = 0, pk = 0, ov = 0;
   const double inv = 1.0 / static_cast<double>(hi - lo);
   for (size_t i = lo; i < hi; ++i) {
@@ -108,6 +113,14 @@ std::string diagnose_window(const std::vector<FrameSample>& fs, size_t lo, size_
   if (fl > 0.35) return "Temporal flicker / quantizer pumping";
   if (pk > 2.2) return "Localized peak defect";
   if (rg > 0.12) return "Ringing / blockiness artifact";
+  if (win_score >= 97.0) return "Negligible master-level variance";
+  if (ov > 1.2) return "Mild HF sharpening / grain boost";
+  if (tr < 0.86) return "Mild temporal grain damping";
+  if (sh < 0.93) return "Mild dark-shadow grain softening";
+  if (bald < 0.88) return "Mild localized grain softening";
+  if (fl > 0.16) return "Mild temporal B-frame fluctuation";
+  if (pk > 0.55) return "Mild localized detail / edge loss";
+  if (rg > 0.05) return "Mild ringing / mosquito noise";
   return "General structural compression loss";
 }
 
@@ -657,14 +670,21 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
 
     std::vector<double> win_scores;
     std::vector<WorstSceneWindow> all_wins;
+    std::vector<double> win_frames;
+    win_frames.reserve(static_cast<size_t>(win_len));
     for (size_t i = 0; i < n; i += static_cast<size_t>(win_len)) {
       const size_t hi = std::min(i + static_cast<size_t>(win_len), n);
-      double ws = 0.0;
-      for (size_t j = i; j < hi; ++j) ws += rt.samples[j].composite;
-      ws /= static_cast<double>(hi - i);
+      win_frames.clear();
+      double wmean = 0.0;
+      for (size_t j = i; j < hi; ++j) {
+        wmean += rt.samples[j].composite;
+        win_frames.push_back(rt.samples[j].composite);
+      }
+      wmean /= static_cast<double>(hi - i);
+      const double ws = 0.75 * wmean + 0.25 * percentile(win_frames, 0.10);
       win_scores.push_back(ws);
       all_wins.push_back({rt.samples[i].frame_idx, rt.samples[hi - 1].frame_idx,
-                          rt.samples[i].frame_idx / fps, ws, diagnose_window(rt.samples, i, hi)});
+                          rt.samples[i].frame_idx / fps, ws, diagnose_window(rt.samples, i, hi, ws)});
     }
     std::sort(all_wins.begin(), all_wins.end(),
               [](const auto& a, const auto& b) { return a.window_score < b.window_score; });
@@ -675,7 +695,7 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
       rep.transparency_score = 100.0;
     } else {
       rep.transparency_score = std::clamp(
-          0.65 * harmonic_mean(win_scores) + 0.25 * percentile(win_scores, 0.05) + 0.10 * percentile(win_scores, 0.01),
+          0.55 * harmonic_mean(win_scores) + 0.30 * percentile(win_scores, 0.05) + 0.15 * percentile(win_scores, 0.01),
           0.0, 100.0);
     }
     rep.tier = classify_tier(rep.transparency_score);

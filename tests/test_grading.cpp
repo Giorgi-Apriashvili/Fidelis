@@ -117,7 +117,7 @@ FIDELIS_TEST(multi_encode_1_to_5_grading_and_bluray_tail_gating) {
   const auto& r_sh = find_rep("oversharpen_hack");
 
   REQUIRE_NEAR(r_id.transparency_score, 100.0, 1e-6);
-  REQUIRE(r_id.tier == TransparencyTier::ArchivalFlickerTransparent);
+  REQUIRE(r_id.tier == TransparencyTier::ReferenceMaster);
   REQUIRE(res->reports[0].encode_path == "identical");
 
   REQUIRE(r_tr.transparency_score >= 88.0);
@@ -218,4 +218,87 @@ FIDELIS_TEST(parallel_multithreaded_determinism_and_1080p_speed) {
   } else {
     REQUIRE(steady_fps > 0.5);
   }
+}
+
+FIDELIS_TEST(upper_bound_high_resolution_discrimination_and_tiers) {
+  class QuantizedBluRaySource final : public IVideoSource {
+   public:
+    QuantizedBluRaySource(int w, int h, int frames, float q_step, float grain_keep)
+        : q_step_(q_step), grain_keep_(grain_keep) {
+      meta_.width = w; meta_.height = h; meta_.num_frames = frames;
+      meta_.fps_num = 24; meta_.fps_den = 1;
+      meta_.format = PixelFormat::YUV420; meta_.sample_type = SampleType::UInt8;
+      meta_.bit_depth = 8; meta_.matrix = ColorMatrix::BT709;
+      meta_.transfer = ColorTransfer::BT709; meta_.range = ColorRange::Limited;
+    }
+    const VideoMetadata& metadata() const noexcept override { return meta_; }
+    bool is_random_access() const noexcept override { return true; }
+    std::string backend_description() const override { return "QuantizedBluRay"; }
+    std::expected<void, std::string> read_frame(int idx, PlanarFrame& out) override {
+      out.allocate(meta_.width, meta_.height, meta_.format, meta_.sample_type, meta_.bit_depth);
+      const int w = meta_.width, h = meta_.height;
+      uint32_t st = 4000u + static_cast<uint32_t>(idx) * 6151u;
+      for (int y = 0; y < h; ++y) {
+        uint8_t* row = out.data(0) + y * out.stride(0);
+        for (int x = 0; x < w; ++x) {
+          float bg = (x < w / 2) ? 48.0f : (96.0f + 45.0f * (static_cast<float>(x) / w));
+          float obj = (((x + idx * 2) / 24 + y / 24) & 1) ? 16.0f : -12.0f;
+          st = st * 1664525u + 1013904223u;
+          float g = (static_cast<float>(st >> 16) / 65535.0f - 0.5f) * 24.0f;
+          float val = bg + obj + g * grain_keep_;
+          if (q_step_ > 0.0f) val = std::round(val / q_step_) * q_step_;
+          row[x] = static_cast<uint8_t>(std::clamp(std::lround(val), 16L, 235L));
+        }
+      }
+      for (int p = 1; p <= 2; ++p) {
+        for (int y = 0; y < out.plane_height(p); ++y) {
+          std::fill_n(out.data(p) + y * out.stride(p), out.plane_width(p), uint8_t{128});
+        }
+      }
+      return {};
+    }
+   private:
+    VideoMetadata meta_;
+    float q_step_;
+    float grain_keep_;
+  };
+
+  QuantizedBluRaySource src(160, 128, 12, 0.0f, 1.00f);
+  QuantizedBluRaySource e0(160, 128, 12, 0.0f, 1.00f);
+  QuantizedBluRaySource e1(160, 128, 12, 1.4f, 0.96f);
+  QuantizedBluRaySource e2(160, 128, 12, 3.0f, 0.90f);
+  QuantizedBluRaySource e3(160, 128, 12, 5.2f, 0.82f);
+  QuantizedBluRaySource e4(160, 128, 12, 8.5f, 0.72f);
+
+  std::vector<std::pair<std::string, IVideoSource*>> list = {
+      {"q0", &e0}, {"q1", &e1}, {"q2", &e2}, {"q3", &e3}, {"q4", &e4}};
+  GradeOptions opts;
+  opts.backend = ComputeBackendPref::Auto;
+  auto res = grade_encodes(src, list, opts);
+  REQUIRE(res.has_value());
+
+  auto score_of = [&](const std::string& n) -> const EncodeReport& {
+    for (const auto& r : res->reports) if (r.encode_path == n) return r;
+    throw std::runtime_error("Missing " + n);
+  };
+  const auto& r0 = score_of("q0");
+  const auto& r1 = score_of("q1");
+  const auto& r2 = score_of("q2");
+  const auto& r3 = score_of("q3");
+  const auto& r4 = score_of("q4");
+  std::cout << "  Upper-bound spread: q0=" << r0.transparency_score << " (" << transparency_tier_name(r0.tier)
+            << "), q1=" << r1.transparency_score << " (" << transparency_tier_name(r1.tier)
+            << "), q2=" << r2.transparency_score << " (" << transparency_tier_name(r2.tier)
+            << "), q3=" << r3.transparency_score << " (" << transparency_tier_name(r3.tier)
+            << "), q4=" << r4.transparency_score << " (" << transparency_tier_name(r4.tier) << ")\n";
+
+  REQUIRE_NEAR(r0.transparency_score, 100.0, 1e-6);
+  REQUIRE(r0.tier == TransparencyTier::ReferenceMaster);
+  REQUIRE(r0.transparency_score > r1.transparency_score + 1.5);
+  REQUIRE(r1.transparency_score > r2.transparency_score + 2.5);
+  REQUIRE(r2.transparency_score > r3.transparency_score + 2.5);
+  REQUIRE(r3.transparency_score > r4.transparency_score + 2.5);
+  REQUIRE(r1.transparency_score >= 92.0);
+  REQUIRE(r2.tier != r0.tier);
+  REQUIRE(r3.tier != r1.tier);
 }
