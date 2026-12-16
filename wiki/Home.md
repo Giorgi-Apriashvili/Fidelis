@@ -18,11 +18,11 @@ Each tool in the Fidelis suite has its own reference pages documenting output co
 ```text
 Rank Encode                      Score  Verdict Tier                   CVVDP SSIMU2(M/P5)  Grain  Shad%   Peak
 -----------------------------------------------------------------------------------------------------------
-#1   z0.mkv                      95.53  Archival / Flicker Transparent   9.842  92.6/89.3    96.4  97.2%   0.25
+#1   z0.mkv                      91.85  Visually Transparent           9.842  92.6/89.3    94.8  97.2%   0.25
 ```
 
 - **Higher is better**: `Score` (`0–100`), `CVVDP` (`0–10 JOD`), `SSIMU2(M/P5)` (`<= 100`), `Grain` (`0–100`).
-- **Target `100.0%`**: `Shad%` (below `100%` means shadow grain loss; above `103%` indicates added shadow noise or sharpening).
+- **Target `100.0%`**: `Shad%` (below `100%` means shadow grain loss; above `102%` indicates added shadow noise or sharpening).
 - **Lower is better**: `Peak` (`0.00` is identical; higher values indicate stronger localized perceptual defects).
 
 ## Maintainer Note

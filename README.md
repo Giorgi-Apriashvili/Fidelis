@@ -38,15 +38,17 @@ Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(
 
 ## The `0.00 – 100.00` Fidelis Transparency Scale
 
-Per-frame regime-adaptive scores are pooled over ~1-second temporal windows using `0.65 × HarmonicMean + 0.25 × P5 + 0.10 × P1` so isolated bad scenes pull the grade down realistically:
+Per-frame regime-adaptive scores are pooled inside ~1-second scene windows (`0.75 × Mean + 0.25 × P10` to catch intra-GOP B-frame dips) and across windows using `0.55 × HarmonicMean + 0.30 × P5 + 0.15 × P1`, with high-resolution upper-bound calibration across `82.00 – 100.00`:
 
 | Score | Verdict Tier | Meaning |
 | :--- | :--- | :--- |
-| **`95.00 – 100.00`** | **Archival / Flicker Transparent** | Indistinguishable even in 1:1 rapid toggle; film grain organic and intact. |
-| **`85.00 – 94.99`** | **Visually Transparent** | Indistinguishable in normal playback and standard 1:1 inspection. |
-| **`70.00 – 84.99`** | **Near-Transparent** | Minor grain softening, localized bald patches, or subtle pause-inspection differences. |
-| **`50.00 – 69.99`** | **Perceptible Loss** | Noticeable compression artifacts, shadow grain loss, or sticky grain during playback. |
-| **`0.00 – 49.99`** | **Degraded / Non-Transparent** | Obvious blocking, smearing, flicker, or structural damage. |
+| **`97.00 – 100.00`** | **Reference / Master** | Bit-exact or master-level parity; negligible measurable loss even under zoomed frame inspection. |
+| **`93.00 – 96.99`** | **Archival Transparent** | Indistinguishable in 1:1 rapid A/B flicker toggle; film grain, dark shadows, and B-frames intact. |
+| **`88.00 – 92.99`** | **Visually Transparent** | Indistinguishable in normal playback and standard 1:1 pause checks; tiny variance only under zoomed A/B toggle. |
+| **`82.00 – 87.99`** | **Playback Transparent** | Transparent at normal playback speed; subtle grain or dark-shadow softening visible in 1:1 pause toggle. |
+| **`70.00 – 81.99`** | **Near-Transparent** | Noticeable pause-inspection softening, localized bald patches, or subtle edge loss. |
+| **`50.00 – 69.99`** | **Perceptible Loss** | Compression artifacts, shadow grain loss, or sticky temporal grain visible during playback. |
+| **`0.00 – 49.99`** | **Degraded / Non-Transparent** | Obvious blocking, smearing, flicker pumping, or structural damage. |
 
 ---
 
