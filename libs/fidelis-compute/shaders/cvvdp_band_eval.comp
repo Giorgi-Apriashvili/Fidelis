@@ -1,0 +1,61 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer CurPyr { float cur_pyr[]; };
+layout(std430, binding = 1) readonly buffer BandDiff { float band_diff[]; };
+layout(std430, binding = 2) readonly buffer MaskBlur { float mask_blur[]; };
+layout(std430, binding = 3) writeonly buffer OutTiles { float out_tiles[]; };
+
+layout(push_constant) uniform Push {
+  uint w, h, tiles_x, ch_kind;
+  uint tile_out_off;
+  float csf_gain;
+  float cpd_c;
+} pc;
+
+shared float sh_lp[256];
+
+void main() {
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint lid = ly * 16u + lx;
+  uint x = gl_WorkGroupID.x * 16u + lx;
+  uint y = gl_WorkGroupID.y * 16u + ly;
+
+  float v35 = 0.0;
+  if (x < pc.w && y < pc.h) {
+    uint n = pc.w * pc.h;
+    uint i = y * pc.w + x;
+    float diff = band_diff[i];
+    if (diff != 0.0) {
+      float lbg = max(cur_pyr[2u * n + i], 0.5);
+      float sql = sqrt(lbg);
+      float lum_ad = sql / (sql + 1.35);
+      float csf;
+      if (pc.ch_kind == 0u) {
+        float peak = 4.5 * (0.55 + 0.45 * lum_ad);
+        float shape = exp(-0.55 * pow(abs(log(pc.cpd_c / peak)), 1.75));
+        csf = pc.csf_gain * lum_ad * shape;
+      } else {
+        csf = pc.csf_gain * lum_ad;
+      }
+      float m_en = mask_blur[i] * csf;
+      float mc = min(m_en, 16.0);
+      float mask_den = 1.0 + 0.55 * pow(max(mc, 0.0), 1.35) + max(0.0, m_en - 16.0) * 1.96;
+      float vis = ((diff / lbg) * csf) / mask_den;
+      v35 = (vis * vis) * (vis * sqrt(max(vis, 0.0)));
+    }
+  }
+
+  sh_lp[lid] = v35;
+  barrier();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) sh_lp[lid] += sh_lp[lid + s];
+    barrier();
+  }
+
+  if (lid == 0u) {
+    out_tiles[pc.tile_out_off + gl_WorkGroupID.y * pc.tiles_x + gl_WorkGroupID.x] = sh_lp[0];
+  }
+}

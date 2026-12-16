@@ -1,0 +1,41 @@
+#version 450
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer SrcDkl { float src_dkl[]; };
+layout(std430, binding = 1) readonly buffer EncDkl { float enc_dkl[]; };
+layout(std430, binding = 2) writeonly buffer OutPyr { float out_pyr[]; };
+
+layout(push_constant) uniform Push {
+  uint count, ch_kind;
+  uint s0, s1, s2, s3;
+  uint e0, e1, e2, e3;
+} pc;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.count) return;
+
+  float l_cur = 0.35 * src_dkl[pc.s0 + i] + 0.30 * src_dkl[pc.s1 + i] +
+                0.20 * src_dkl[pc.s2 + i] + 0.15 * src_dkl[pc.s3 + i];
+  float s_cur, e_cur;
+  if (pc.ch_kind == 0u) {
+    s_cur = l_cur;
+    e_cur = 0.35 * enc_dkl[pc.e0 + i] + 0.30 * enc_dkl[pc.e1 + i] +
+            0.20 * enc_dkl[pc.e2 + i] + 0.15 * enc_dkl[pc.e3 + i];
+  } else if (pc.ch_kind == 1u) {
+    s_cur = 0.50 * src_dkl[pc.s0 + i] - 0.50 * src_dkl[pc.s1 + i] +
+            0.25 * src_dkl[pc.s2 + i] - 0.25 * src_dkl[pc.s3 + i];
+    e_cur = 0.50 * enc_dkl[pc.e0 + i] - 0.50 * enc_dkl[pc.e1 + i] +
+            0.25 * enc_dkl[pc.e2 + i] - 0.25 * enc_dkl[pc.e3 + i];
+  } else {
+    uint co = (pc.ch_kind == 2u) ? pc.count : (2u * pc.count);
+    s_cur = 0.40 * src_dkl[pc.s0 + co + i] + 0.30 * src_dkl[pc.s1 + co + i] +
+            0.20 * src_dkl[pc.s2 + co + i] + 0.10 * src_dkl[pc.s3 + co + i];
+    e_cur = 0.40 * enc_dkl[pc.e0 + co + i] + 0.30 * enc_dkl[pc.e1 + co + i] +
+            0.20 * enc_dkl[pc.e2 + co + i] + 0.10 * enc_dkl[pc.e3 + co + i];
+  }
+
+  out_pyr[i] = s_cur;
+  out_pyr[pc.count + i] = e_cur;
+  out_pyr[2u * pc.count + i] = l_cur;
+}

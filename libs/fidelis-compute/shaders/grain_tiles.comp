@@ -1,0 +1,119 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer Perc { float perc[]; };
+layout(std430, binding = 1) readonly buffer Lin { float lin[]; };
+layout(std430, binding = 2) readonly buffer G1 { float g1[]; };
+layout(std430, binding = 3) readonly buffer G2 { float g2[]; };
+layout(std430, binding = 4) readonly buffer G4 { float g4[]; };
+layout(std430, binding = 5) buffer MaskBuf { uint mask_buf[]; };
+layout(std430, binding = 6) writeonly buffer HfOut { float hf_out[]; };
+layout(std430, binding = 7) readonly buffer CurSrcHf { float cur_src_hf[]; };
+layout(std430, binding = 8) readonly buffer PrevSrcHf { float prev_src_hf[]; };
+layout(std430, binding = 9) readonly buffer PrevEncHf { float prev_enc_hf[]; };
+layout(std430, binding = 10) writeonly buffer TileOut { float tile_out[]; };
+
+layout(push_constant) uniform Push {
+  uint width, height, tiles_x, mode;
+  uint mask_off, hf_out_off, cur_src_hf_off, prev_src_hf_off, prev_enc_hf_off, tile_out_off;
+} pc;
+
+shared float sh0[256];
+shared float sh1[256];
+shared float sh2[256];
+shared float sh3[256];
+shared float sh4[256];
+
+void main() {
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint lid = ly * 16u + lx;
+  bool is_enc = (pc.mode & 1u) != 0u;
+  bool has_prev = (pc.mode & 2u) != 0u;
+
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0;
+  uint base_x = gl_WorkGroupID.x * 32u + lx * 2u;
+  uint base_y = gl_WorkGroupID.y * 32u + ly * 2u;
+
+  for (uint dy = 0u; dy < 2u; ++dy) {
+    uint y = base_y + dy;
+    if (y >= pc.height) continue;
+    for (uint dx = 0u; dx < 2u; ++dx) {
+      uint x = base_x + dx;
+      if (x >= pc.width) continue;
+
+      uint idx = y * pc.width + x;
+      float p = perc[idx];
+      float v1 = g1[idx];
+      float v2 = g2[idx];
+      float v4 = g4[idx];
+      float bf = p - v1;
+      float bm = v1 - v2;
+      float bc = v2 - v4;
+      float hf = bf + 0.75 * bm;
+      hf_out[pc.hf_out_off + idx] = hf;
+
+      uint m;
+      if (!is_enc) {
+        if (x == 0u || y == 0u || x + 1u == pc.width || y + 1u == pc.height) {
+          m = 1u;
+        } else {
+          uint rm = (y - 1u) * pc.width + x;
+          uint rc = idx;
+          uint rp = (y + 1u) * pc.width + x;
+          float gx = -g2[rm - 1u] + g2[rm + 1u] - 2.0 * g2[rc - 1u] + 2.0 * g2[rc + 1u] -
+                     g2[rp - 1u] + g2[rp + 1u];
+          float gy = -g2[rm - 1u] - 2.0 * g2[rm] - g2[rm + 1u] +
+                     g2[rp - 1u] + 2.0 * g2[rp] + g2[rp + 1u];
+          m = (gx * gx + gy * gy > 0.0196) ? 0u : 1u;
+        }
+        mask_buf[pc.mask_off + idx] = m;
+      } else {
+        m = mask_buf[pc.mask_off + idx];
+      }
+
+      if (m != 0u) {
+        a0 += bf * bf;
+        a1 += bm * bm;
+        a2 += bc * bc;
+        if (!is_enc) {
+          a3 += lin[idx];
+          a4 += 1.0;
+        } else if (has_prev) {
+          a3 += abs(cur_src_hf[pc.cur_src_hf_off + idx] - prev_src_hf[pc.prev_src_hf_off + idx]);
+          a4 += abs(hf - prev_enc_hf[pc.prev_enc_hf_off + idx]);
+        }
+      }
+    }
+  }
+
+  sh0[lid] = a0;
+  sh1[lid] = a1;
+  sh2[lid] = a2;
+  sh3[lid] = a3;
+  sh4[lid] = a4;
+  barrier();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) {
+      sh0[lid] += sh0[lid + s];
+      sh1[lid] += sh1[lid + s];
+      sh2[lid] += sh2[lid + s];
+      sh3[lid] += sh3[lid + s];
+      sh4[lid] += sh4[lid + s];
+    }
+    barrier();
+  }
+
+  if (lid == 0u) {
+    uint o = pc.tile_out_off + (gl_WorkGroupID.y * pc.tiles_x + gl_WorkGroupID.x) * 8u;
+    tile_out[o + 0u] = sh0[0];
+    tile_out[o + 1u] = sh1[0];
+    tile_out[o + 2u] = sh2[0];
+    tile_out[o + 3u] = sh3[0];
+    tile_out[o + 4u] = sh4[0];
+    tile_out[o + 5u] = 0.0;
+    tile_out[o + 6u] = 0.0;
+    tile_out[o + 7u] = 0.0;
+  }
+}

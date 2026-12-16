@@ -1,0 +1,140 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer RawIn { uint raw[]; };
+layout(std430, binding = 1) writeonly buffer OutRgb { float out_rgb[]; };
+layout(std430, binding = 2) writeonly buffer OutDkl { float out_dkl[]; };
+
+layout(push_constant) uniform Push {
+  uint width, height, cw, ch;
+  uint p0_byte_off, p1_byte_off, p2_byte_off, flags;
+  uint rgb_float_base, dkl_float_base;
+  float y_off, y_scale, c_off, c_scale;
+  float rv, gu, gv, bu;
+  float dkl_scale, black_nits;
+} pc;
+
+float read_sample(uint plane_byte_off, uint row_w, uint x, uint y, uint st) {
+  uint idx = y * row_w + x;
+  if (st == 0u) {
+    uint b = plane_byte_off + idx;
+    return float((raw[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu);
+  }
+  if (st == 1u) {
+    uint b = (plane_byte_off >> 1u) + idx;
+    return float((raw[b >> 1u] >> ((b & 1u) * 16u)) & 0xFFFFu);
+  }
+  uint b = (plane_byte_off >> 2u) + idx;
+  return uintBitsToFloat(raw[b]);
+}
+
+float apply_eotf(float v, uint tf) {
+  if (tf == 2u) return max(v, 0.0);  // Linear
+  float vc = clamp(v, 0.0, 1.0);
+  if (tf == 0u) return vc <= 0.0 ? 0.0 : pow(vc, 2.4);  // BT.1886
+  if (tf == 1u) {  // sRGB
+    if (vc <= 0.0) return 0.0;
+    if (vc <= 0.04045) return vc / 12.92;
+    return pow((vc + 0.055) / 1.055, 2.4);
+  }
+  if (tf == 3u) {  // PQ ST.2084
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = (2523.0 / 4096.0) * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = (2413.0 / 4096.0) * 32.0;
+    const float c3 = (2392.0 / 4096.0) * 32.0;
+    float vp = pow(vc, 1.0 / m2);
+    float num = max(vp - c1, 0.0);
+    float den = max(c2 - c3 * vp, 1e-6);
+    return 100.0 * pow(num / den, 1.0 / m1);
+  }
+  // HLG (tf == 4u)
+  const float a = 0.17883277;
+  const float b = 1.0 - 4.0 * a;
+  const float c = 0.55991073;
+  float scene = vc <= 0.5 ? (vc * vc) / 3.0 : (exp((vc - c) / a) + b) / 12.0;
+  return pow(max(scene, 0.0), 1.2) * 10.0;
+}
+
+void main() {
+  uint x = gl_GlobalInvocationID.x;
+  uint y = gl_GlobalInvocationID.y;
+  if (x >= pc.width || y >= pc.height) return;
+
+  uint fmt = pc.flags & 7u;
+  uint st = (pc.flags >> 3u) & 3u;
+  uint tf = (pc.flags >> 5u) & 7u;
+  bool sub_x = ((pc.flags >> 8u) & 1u) != 0u;
+  bool sub_y = ((pc.flags >> 9u) & 1u) != 0u;
+
+  float r, g, b;
+  if (fmt == 3u || fmt == 4u) {  // PlanarRGB or Gray
+    r = clamp((read_sample(pc.p0_byte_off, pc.width, x, y, st) - pc.y_off) * pc.y_scale, 0.0, 1.0);
+    if (fmt == 4u) {
+      g = r;
+      b = r;
+    } else {
+      g = clamp((read_sample(pc.p1_byte_off, pc.width, x, y, st) - pc.y_off) * pc.y_scale, 0.0, 1.0);
+      b = clamp((read_sample(pc.p2_byte_off, pc.width, x, y, st) - pc.y_off) * pc.y_scale, 0.0, 1.0);
+    }
+  } else {
+    float yf = (read_sample(pc.p0_byte_off, pc.width, x, y, st) - pc.y_off) * pc.y_scale;
+    int cy0 = sub_y ? int(y >> 1u) : int(y);
+    int cy1 = cy0;
+    float wy = 0.0;
+    if (sub_y) {
+      cy1 = ((y & 1u) == 0u) ? max(cy0 - 1, 0) : min(cy0 + 1, int(pc.ch) - 1);
+      wy = 0.25;
+    }
+    float u_v, v_v;
+    if (!sub_x) {
+      u_v = (1.0 - wy) * read_sample(pc.p1_byte_off, pc.cw, x, uint(cy0), st) +
+            wy * read_sample(pc.p1_byte_off, pc.cw, x, uint(cy1), st);
+      v_v = (1.0 - wy) * read_sample(pc.p2_byte_off, pc.cw, x, uint(cy0), st) +
+            wy * read_sample(pc.p2_byte_off, pc.cw, x, uint(cy1), st);
+    } else {
+      uint cx0 = x >> 1u;
+      uint cx1 = min(cx0 + 1u, pc.cw - 1u);
+      float wx = ((x & 1u) != 0u) ? 0.5 : 0.0;
+      float ua = (1.0 - wx) * read_sample(pc.p1_byte_off, pc.cw, cx0, uint(cy0), st) +
+                 wx * read_sample(pc.p1_byte_off, pc.cw, cx1, uint(cy0), st);
+      float ub = (1.0 - wx) * read_sample(pc.p1_byte_off, pc.cw, cx0, uint(cy1), st) +
+                 wx * read_sample(pc.p1_byte_off, pc.cw, cx1, uint(cy1), st);
+      float va = (1.0 - wx) * read_sample(pc.p2_byte_off, pc.cw, cx0, uint(cy0), st) +
+                 wx * read_sample(pc.p2_byte_off, pc.cw, cx1, uint(cy0), st);
+      float vb = (1.0 - wx) * read_sample(pc.p2_byte_off, pc.cw, cx0, uint(cy1), st) +
+                 wx * read_sample(pc.p2_byte_off, pc.cw, cx1, uint(cy1), st);
+      u_v = (1.0 - wy) * ua + wy * ub;
+      v_v = (1.0 - wy) * va + wy * vb;
+    }
+    float uf = (u_v - pc.c_off) * pc.c_scale;
+    float vf = (v_v - pc.c_off) * pc.c_scale;
+    r = clamp(yf + pc.rv * vf, 0.0, 1.0);
+    g = clamp(yf + pc.gu * uf + pc.gv * vf, 0.0, 1.0);
+    b = clamp(yf + pc.bu * uf, 0.0, 1.0);
+  }
+
+  float rl = apply_eotf(r, tf);
+  float gl = apply_eotf(g, tf);
+  float bl = apply_eotf(b, tf);
+
+  uint n = pc.width * pc.height;
+  uint idx = y * pc.width + x;
+  uint ri = pc.rgb_float_base + idx;
+  out_rgb[ri] = rl;
+  out_rgb[ri + n] = gl;
+  out_rgb[ri + 2u * n] = bl;
+
+  float rn = rl * pc.dkl_scale + pc.black_nits;
+  float gn = gl * pc.dkl_scale + pc.black_nits;
+  float bn = bl * pc.dkl_scale + pc.black_nits;
+  float L = 0.2072 * rn + 0.4596 * gn + 0.0258 * bn;
+  float M = 0.0566 * rn + 0.2279 * gn + 0.0229 * bn;
+  float S = 0.0088 * rn + 0.0684 * gn + 0.9228 * bn;
+  float ach = L + M;
+
+  uint di = pc.dkl_float_base + idx;
+  out_dkl[di] = ach;
+  out_dkl[di + n] = L - 2.2531 * M;
+  out_dkl[di + 2u * n] = S - ach;
+}

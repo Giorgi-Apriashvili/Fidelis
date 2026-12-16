@@ -1,0 +1,73 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { float dst[]; };
+
+layout(push_constant) uniform Push {
+  uint width, height, radius, dir;
+  uint src_off, dst_off, pad0, pad1;
+  vec4 w[4];
+} pc;
+
+shared float sh_h[16][48];
+shared float sh_v[48][17];
+
+float weight_at(uint k) {
+  return pc.w[k >> 2u][k & 3u];
+}
+
+void main() {
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint lid = ly * 16u + lx;
+  uint x = gl_WorkGroupID.x * 16u + lx;
+  uint y = gl_WorkGroupID.y * 16u + ly;
+  int rad = int(pc.radius);
+  int max_x = int(pc.width) - 1;
+  int max_y = int(pc.height) - 1;
+
+  if (pc.dir == 0u) {
+    uint span = 16u + 2u * pc.radius;
+    uint total = 16u * span;
+    int gx0 = int(gl_WorkGroupID.x * 16u) - rad;
+    int gy0 = int(gl_WorkGroupID.y * 16u);
+    for (uint i = lid; i < total; i += 256u) {
+      uint sy = i / span;
+      uint sx = i - sy * span;
+      int ix = clamp(gx0 + int(sx), 0, max_x);
+      int iy = clamp(gy0 + int(sy), 0, max_y);
+      sh_h[sy][sx] = src[pc.src_off + uint(iy) * pc.width + uint(ix)];
+    }
+    barrier();
+    if (x < pc.width && y < pc.height) {
+      uint cx = lx + pc.radius;
+      float acc = sh_h[ly][cx] * weight_at(0u);
+      for (uint k = 1u; k <= pc.radius; ++k) {
+        acc += (sh_h[ly][cx - k] + sh_h[ly][cx + k]) * weight_at(k);
+      }
+      dst[pc.dst_off + y * pc.width + x] = acc;
+    }
+  } else {
+    uint span = 16u + 2u * pc.radius;
+    uint total = span * 16u;
+    int gx0 = int(gl_WorkGroupID.x * 16u);
+    int gy0 = int(gl_WorkGroupID.y * 16u) - rad;
+    for (uint i = lid; i < total; i += 256u) {
+      uint sy = i >> 4u;
+      uint sx = i & 15u;
+      int ix = clamp(gx0 + int(sx), 0, max_x);
+      int iy = clamp(gy0 + int(sy), 0, max_y);
+      sh_v[sy][sx] = src[pc.src_off + uint(iy) * pc.width + uint(ix)];
+    }
+    barrier();
+    if (x < pc.width && y < pc.height) {
+      uint cy = ly + pc.radius;
+      float acc = sh_v[cy][lx] * weight_at(0u);
+      for (uint k = 1u; k <= pc.radius; ++k) {
+        acc += (sh_v[cy - k][lx] + sh_v[cy + k][lx]) * weight_at(k);
+      }
+      dst[pc.dst_off + y * pc.width + x] = acc;
+    }
+  }
+}

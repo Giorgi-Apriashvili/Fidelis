@@ -1,0 +1,22 @@
+#version 450
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer InRgb { float rgb[]; };
+layout(std430, binding = 1) writeonly buffer OutPerc { float perc[]; };
+layout(std430, binding = 2) writeonly buffer OutLin { float lin[]; };
+
+layout(push_constant) uniform Push {
+  uint count, rgb_off, perc_off, lin_off;
+} pc;
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.count) return;
+
+  float r = rgb[pc.rgb_off + i];
+  float g = rgb[pc.rgb_off + pc.count + i];
+  float b = rgb[pc.rgb_off + 2u * pc.count + i];
+  float lv = max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+  lin[pc.lin_off + i] = lv;
+  perc[pc.perc_off + i] = pow(lv + 1e-4, 1.0 / 3.0);
+}

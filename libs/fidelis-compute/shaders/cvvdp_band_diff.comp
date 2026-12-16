@@ -1,0 +1,60 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer CurPyr { float cur_pyr[]; };
+layout(std430, binding = 1) readonly buffer DnPyr { float dn_pyr[]; };
+layout(std430, binding = 2) writeonly buffer BandDiff { float band_diff[]; };
+layout(std430, binding = 3) writeonly buffer MaskRaw { float mask_raw[]; };
+
+layout(push_constant) uniform Push {
+  uint w, h, dw, dh, last_band;
+} pc;
+
+void main() {
+  uint x = gl_GlobalInvocationID.x;
+  uint y = gl_GlobalInvocationID.y;
+  if (x >= pc.w || y >= pc.h) return;
+
+  uint n = pc.w * pc.h;
+  uint i = y * pc.w + x;
+  float s0 = cur_pyr[i];
+  float e0 = cur_pyr[n + i];
+  float la = cur_pyr[2u * n + i];
+
+  float vs = s0;
+  float ve = e0;
+  if (pc.last_band == 0u) {
+    float fy = (float(y) + 0.5) * 0.5 - 0.5;
+    int y0 = clamp(int(floor(fy)), 0, int(pc.dh) - 1);
+    int y1 = clamp(y0 + 1, 0, int(pc.dh) - 1);
+    float wy = clamp(fy - float(y0), 0.0, 1.0);
+    float omwy = 1.0 - wy;
+
+    float fx = (float(x) + 0.5) * 0.5 - 0.5;
+    int x0 = clamp(int(floor(fx)), 0, int(pc.dw) - 1);
+    int x1 = clamp(x0 + 1, 0, int(pc.dw) - 1);
+    float wx = clamp(fx - float(x0), 0.0, 1.0);
+    float omwx = 1.0 - wx;
+
+    uint dn = pc.dw * pc.dh;
+    uint i00 = uint(y0) * pc.dw + uint(x0);
+    uint i01 = uint(y0) * pc.dw + uint(x1);
+    uint i10 = uint(y1) * pc.dw + uint(x0);
+    uint i11 = uint(y1) * pc.dw + uint(x1);
+
+    float sa = dn_pyr[i00] * omwx + dn_pyr[i01] * wx;
+    float sb = dn_pyr[i10] * omwx + dn_pyr[i11] * wx;
+    float su = sa * omwy + sb * wy;
+
+    float ea = dn_pyr[dn + i00] * omwx + dn_pyr[dn + i01] * wx;
+    float eb = dn_pyr[dn + i10] * omwx + dn_pyr[dn + i11] * wx;
+    float eu = ea * omwy + eb * wy;
+
+    vs = s0 - su;
+    ve = e0 - eu;
+  }
+
+  float lbg = max(la, 0.5);
+  band_diff[i] = abs(vs - ve);
+  mask_raw[i] = min(abs(vs), abs(ve)) / lbg;
+}
