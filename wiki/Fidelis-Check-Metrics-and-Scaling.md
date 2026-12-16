@@ -11,9 +11,9 @@ Compute: Vulkan (NVIDIA GeForce RTX 4090) + AVX2 (32T) | Content Profile: Fine G
 Date: 2026-12-16 01:05:10
 =====================================================================================
 
-Rank Encode                      Score  Verdict Tier                   CVVDP SSIMU2(M/P5)  Grain  Shad%   Peak
------------------------------------------------------------------------------------------------------------
-#1   z0.mkv                      91.85  Visually Transparent           9.842  92.6/89.3    94.8  97.2%   0.25
+Rank Encode                      Score  Verdict Tier                   CVVDP SSIMU2(M/P5)  Grain  Shad%   Peak  Band
+-----------------------------------------------------------------------------------------------------------------
+#1   z0.mkv                      91.85  Visually Transparent           9.842  92.6/89.3    94.8  97.2%   0.25  0.04
 
 Worst Scene Windows (Diagnostic Breakdown):
   z0.mkv
@@ -27,7 +27,7 @@ Worst Scene Windows (Diagnostic Breakdown):
 | Field | Meaning |
 | :--- | :--- |
 | `Source` | Source filename, active dimensions (`WxH`), frame rate, bit depth, and active decoder backend (`AviSynth+ (.avs)`, `AviSynth+ (BestSource/...)`, `FFmpeg Stream`, or `Native Y4M`). |
-| `Compute` | Execution backend: `Vulkan (<GPU>) + AVX2 (<N>T)` when the Vulkan 1.3 compute pipeline executes planar color conversion (`YUV/RGB -> LinearRGB + DKL + XYB`) and all four psychovisual analyzers (`CVVDP`, `SSIMULACRA2`, `GrainTexture`, `Butteraugli`) in `DEVICE_LOCAL` VRAM on a dedicated async-compute queue with `HOST_CACHED` staging buffers while `<N>` CPU threads handle parallel decoding, staging, and final tile reductions; or `CPU AVX2 (<N>T)` when running pure CPU. |
+| `Compute` | Execution backend: `Vulkan (<GPU>) + AVX2 (<N>T)` when the Vulkan 1.3 compute pipeline executes planar color conversion (`YUV/RGB -> LinearRGB + DKL + XYB`) and all five psychovisual analyzers (`CVVDP`, `SSIMULACRA2`, `GrainTexture`, `Butteraugli`, `Banding`) in `DEVICE_LOCAL` VRAM on a dedicated async-compute queue with `HOST_CACHED` staging buffers while `<N>` CPU threads handle parallel decoding, staging, and final tile reductions; or `CPU AVX2 (<N>T)` when running pure CPU. |
 | `Content Profile` | Dominant film-grain regime voted across evaluated frames (see [Content Profiles & Pillar Weights](#content-profiles--pillar-weights)). |
 | `Evaluated` | Total sampled frames evaluated after `--start`, `--frames`, and `--every`. |
 | `Date` | Local wall-clock timestamp (`YYYY-MM-DD HH:MM:SS`) recorded in console and `--log` reports. |
@@ -47,6 +47,7 @@ Worst Scene Windows (Diagnostic Breakdown):
 | `Grain` | `grain_fidelity` | `0.0 – 100.0` | `100.0` | Higher is better |
 | `Shad%` | `shadow_grain_retention` | `0.0% – 100.0%+` | `100.0%` (`1.0000`) | Target `100.0%` (`< 100%` loss, `> 102%` boost) |
 | `Peak` | `butteraugli_peak_p99` | `0.00+` distance | `0.00` | **Lower is better** |
+| `Band` | `banding_introduced_jnd` | `0.00+` JND | `0.00` | **Lower is better** (encoder-introduced banding) |
 
 ---
 
@@ -56,9 +57,9 @@ Worst Scene Windows (Diagnostic Breakdown):
 
 Composite transparency grade combining four psychovisual pillars (`CVVDP`, `SSIMU2`, `Grain`, and `Peak`).
 
-1. **Per-frame calibrated fusion**: Each metric is mapped onto a `0–100` sub-grade (`G_cv`, `G_s2`, `G_gr`, `G_pk`) and combined using the frame's Content Profile weights:
+1. **Per-frame calibrated fusion**: Each metric is mapped onto a `0–100` sub-grade (`G_cv`, `G_s2`, `G_gr`, `G_pk`) and combined using the frame's Content Profile weights, subtracting any oversharpening or encoder-introduced banding penalty (`band_pen = min(22, 2.6 * (introduced_jnd - 0.45)^1.15)` when `introduced_jnd > 0.45 JND`, `0` otherwise):
    ```text
-   frame_score = clamp(w_cv * G_cv + w_s2 * G_s2 + w_gr * G_gr + w_pk * G_pk - 0.45 * oversharpen_penalty, 0, 100)
+   frame_score = clamp(w_cv * G_cv + w_s2 * G_s2 + w_gr * G_gr + w_pk * G_pk - 0.45 * oversharpen_penalty - band_pen, 0, 100)
    ```
    Frames with zero measurable distortion (`SSIMU2 >= 99.9999`, `CVVDP >= 9.9999`, `Peak < 1e-6`) receive an exact `100.00`.
 2. **Scene-window pooling (~1 second per window)**: Evaluated frames are grouped into consecutive windows of `round(fps / stride)` frames (e.g., 24 frames at 23.976 fps with `--every 1`). Each window blends the window mean with its 10th-percentile worst frames so intra-GOP B-frame dips register directly:
@@ -165,6 +166,10 @@ Fidelis measures the source frame's non-edge high-frequency RMS (`source_grain_s
 | `temporal_grain_refresh` | `0.0000 – 1.0000+` | Ratio of frame-to-frame non-edge HF `L1` variation (`encode / source`); `1.0` = organic grain motion, `< 0.65` = sticky/frozen "wallpaper" grain. |
 | `oversharpen_penalty` | `0.0 – 35.0` | Penalty applied when `fine_retention > 1.07` (`min(35, (fine_retention - 1.07) * 55)`), guarding against sharpening cheats. |
 | `butteraugli_3norm` | `0.0000+` | Frame-mean Butteraugli 3-norm spatial error distance (lower is better). |
+| `banding_score` | `0.00 – 100.00` | Encoder-introduced banding cleanliness score (`100.00` = zero added banding). |
+| `banding_introduced_jnd` | `0.0000+` | Pooled (`0.50 * Mean + 0.50 * P95`) encoder-introduced banding severity in JND units (`Band` column). |
+| `banding_raw_jnd` | `0.0000+` | Frame-mean total visible banding in the encode (including inherited source banding). |
+| `introduced_banded_ranges` | array | Contiguous frame ranges where the encode introduced `>= 1.00 JND` false contouring above the source. |
 
 ---
 
@@ -177,18 +182,20 @@ Each window is assigned the first matching primary diagnosis in priority order (
 | Priority | Diagnosis Label | Trigger Threshold (Window Mean / Score) |
 | :---: | :--- | :--- |
 | 1 | `Artificial oversharpening / HF boost` | `oversharpen_penalty > 4.0` |
-| 2 | `Sticky / frozen temporal grain` | `temporal_grain_refresh < 0.65` |
-| 3 | `Shadow grain stripping` | `shadow_grain_retention < 0.78` (`Shad% < 78.0%`) |
-| 4 | `Localized bald patch / smearing` | `bald_patch_p5 < 0.78` |
-| 5 | `Temporal flicker / quantizer pumping` | `transient_flicker_dist > 0.35` |
-| 6 | `Localized peak defect` | `butteraugli_peak > 2.2` |
-| 7 | `Ringing / blockiness artifact` | `ringing_artifact > 0.12` |
-| 8 | `Negligible master-level variance` | `window_score >= 97.0` |
-| 9 | `Mild HF sharpening / grain boost` | `oversharpen_penalty > 1.2` |
-| 10 | `Mild temporal grain damping` | `temporal_grain_refresh < 0.86` |
-| 11 | `Mild dark-shadow grain softening` | `shadow_grain_retention < 0.93` (`Shad% < 93.0%`) |
-| 12 | `Mild localized grain softening` | `bald_patch_p5 < 0.88` |
-| 13 | `Mild temporal B-frame fluctuation` | `transient_flicker_dist > 0.16` |
-| 14 | `Mild localized detail / edge loss` | `butteraugli_peak > 0.55` |
-| 15 | `Mild ringing / mosquito noise` | `ringing_artifact > 0.05` |
-| 16 | `General structural compression loss` | Default when none of the above thresholds trips |
+| 2 | `Encoder-introduced chroma / shadow / gradient banding` | `banding_introduced_jnd > 1.8` |
+| 3 | `Sticky / frozen temporal grain` | `temporal_grain_refresh < 0.65` |
+| 4 | `Shadow grain stripping` | `shadow_grain_retention < 0.78` (`Shad% < 78.0%`) |
+| 5 | `Localized bald patch / smearing` | `bald_patch_p5 < 0.78` |
+| 6 | `Temporal flicker / quantizer pumping` | `transient_flicker_dist > 0.35` |
+| 7 | `Localized peak defect` | `butteraugli_peak > 2.2` |
+| 8 | `Ringing / blockiness artifact` | `ringing_artifact > 0.12` |
+| 9 | `Negligible master-level variance` | `window_score >= 97.0` |
+| 10 | `Mild encoder-introduced banding` | `banding_introduced_jnd > 0.85` |
+| 11 | `Mild HF sharpening / grain boost` | `oversharpen_penalty > 1.2` |
+| 12 | `Mild temporal grain damping` | `temporal_grain_refresh < 0.86` |
+| 13 | `Mild dark-shadow grain softening` | `shadow_grain_retention < 0.93` (`Shad% < 93.0%`) |
+| 14 | `Mild localized grain softening` | `bald_patch_p5 < 0.88` |
+| 15 | `Mild temporal B-frame fluctuation` | `transient_flicker_dist > 0.16` |
+| 16 | `Mild localized detail / edge loss` | `butteraugli_peak > 0.55` |
+| 17 | `Mild ringing / mosquito noise` | `ringing_artifact > 0.05` |
+| 18 | `General structural compression loss` | Default when none of the above thresholds trips |

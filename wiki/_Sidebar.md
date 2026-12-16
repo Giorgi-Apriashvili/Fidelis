@@ -2,6 +2,7 @@
 
 ### `fidelis` CLI
 - [Fidelis Check: Metrics & Scaling](Fidelis-Check-Metrics-and-Scaling)
+- [Fidelis Band: Detection & Scaling](Fidelis-Band-Detection-and-Scaling)
 - [CLI Reference & Workflows](CLI-Reference-and-Workflows)
 
 ### Links

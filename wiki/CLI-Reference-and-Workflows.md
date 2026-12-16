@@ -6,6 +6,7 @@ Command-line usage, options, pre-flight checks, and exit codes for `fidelis`.
 
 ```powershell
 fidelis check  <source> <enc1> [enc2 ...] [options]
+fidelis band   <input1> [input2 ...] [options]
 fidelis info   <input>  [--decoder auto|avs|ffmpeg|y4m]
 fidelis update [--check]
 fidelis --version
@@ -22,7 +23,7 @@ Grades one or more candidate encodes against a single reference source in one pa
 | :--- | :--- | :--- |
 | `--json <file>` | off | Write full structured metrics, warnings, and up to 5 worst scene windows per encode to `<file>`. |
 | `--log [file]` | off | Write the human-readable report to `<source_dir>/<sourcename>_fidelis_check.log` (or `<file>`, or `<dir>/<sourcename>_fidelis_check.log` if a directory is given). Appends with a blank separator line if the file already exists. |
-| `--backend <auto\|vulkan\|cpu>` | `auto` | Select full Vulkan 1.3 GPU compute (planar color conversion, `CVVDP`, `SSIMULACRA2`, `GrainTexture`, and `Butteraugli` in `DEVICE_LOCAL` VRAM) + CPU decode/reduction, require Vulkan, or force pure CPU AVX2. On Windows systems without `vulkan-1.dll`, `auto` falls back cleanly to CPU AVX2. |
+| `--backend <auto\|vulkan\|cpu>` | `auto` | Select full Vulkan 1.3 GPU compute (planar color conversion, `CVVDP`, `SSIMULACRA2`, `GrainTexture`, `Butteraugli`, and `Banding` in `DEVICE_LOCAL` VRAM) + CPU decode/reduction, require Vulkan, or force pure CPU AVX2. On Windows systems without `vulkan-1.dll`, `auto` falls back cleanly to CPU AVX2. |
 | `--decoder <auto\|avs\|ffmpeg\|y4m>` | `auto` | Container decoding preference. `.avs` always uses native AviSynth+ C-API; `.y4m` uses the built-in Y4M reader; containers try AviSynth+ (`BestSource` with `cachemode=0`, `L-SMASH`, `FFMS2`) then fall back to `FFmpeg Stream`. |
 | `--start <frame>` | `0` | Zero-based starting source frame index. |
 | `--frames <count>` | all | Maximum number of sampled frames to evaluate (`0` = all remaining frames). |
@@ -31,6 +32,32 @@ Grades one or more candidate encodes against a single reference source in one pa
 | `--crop <x:y:w:h>` | auto | Manual source crop rectangle override, bypassing automatic border detection. |
 | `--nits <float>` | `100.0` | SDR reference display peak white luminance in `cd/m²` used by `CVVDP`. |
 | `--no-progress` | off | Suppress the interactive stderr progress bar (useful for CI/scripts). |
+
+---
+
+## `fidelis band` Options
+
+Detects luma, 4:2:0 chroma, and flickering temporal banding in one or more videos/scripts (blind mode) or isolates encoder-introduced banding against a reference source (`--ref`). Alias: `fidelis banding`.
+
+```powershell
+# Blind source/script audit with frame-range export for AviSynth ReplaceFramesSimple
+fidelis band Source.avs --ranges ranges.txt --log --json band.json
+
+# Compare deband filters without a reference
+fidelis band Source.avs Debanded.avs --ranges ranges_dir/
+
+# Isolate encoder-introduced banding against a source and export per-frame CSV trace
+fidelis band enc1.mkv enc2.mkv --ref Source.avs --threshold 1.0 --ranges intro_ranges/ --trace trace.csv
+```
+
+In addition to all common options (`--json`, `--log` defaulting to `<anchor>_fidelis_band.log`, `--backend`, `--decoder`, `--start`, `--frames`, `--every`, `--threads`, `--crop`, `--nits`, `--no-progress`), `fidelis band` accepts:
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--ref <source>` | off | Run reference-differential mode against `<source>` (with pre-flight auto-crop and frame-sync checks) to separate encoder-introduced banding from inherited source banding. |
+| `--threshold <jnd>` | `1.00` | Entry severity threshold (in JND units) for contiguous banded frame-range detection. |
+| `--ranges <file\|dir>` | off | Write detected `[start_frame end_frame]` ranges with severity/timestamp/diagnosis comments (directly compatible with AviSynth `ReplaceFramesSimple`). When `<dir>` is a directory (or multiple inputs with a directory path), writes `<stem>_fidelis_ranges.txt` per input. |
+| `--trace <file.csv>` | off | Write per-frame banding timeline CSV (and include `frame_trace[]` in `--json` when both flags are used). |
 
 ---
 

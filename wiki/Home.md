@@ -6,24 +6,26 @@ Each tool in the Fidelis suite has its own reference pages documenting output co
 
 ## Tools
 
-### `fidelis` (Transparency Grader CLI)
+### `fidelis` CLI
 
 - **[Fidelis Check — Metrics, Terms & Scaling](Fidelis-Check-Metrics-and-Scaling)**  
-  Definitions, native scales, calibration curves, Content Profile (`GrainRegime`) weights, temporal window pooling, JSON schema fields, and `Worst Scene Windows` diagnostic thresholds for `Score`, `Verdict Tier`, `CVVDP`, `SSIMU2(M/P5)`, `Grain`, `Shad%`, and `Peak`.
+  Definitions, native scales, calibration curves, Content Profile (`GrainRegime`) weights, temporal window pooling, JSON schema fields, and `Worst Scene Windows` diagnostic thresholds for `Score`, `Verdict Tier`, `CVVDP`, `SSIMU2(M/P5)`, `Grain`, `Shad%`, `Peak`, and `Band`.
+- **[Fidelis Band — Detection, Metrics & Scaling](Fidelis-Band-Detection-and-Scaling)**  
+  Blind and reference-differential banding analysis (`fidelis band`), ITU-R BT.1886 Barten CSF 3-ribbon (`20x4 px`) edge-blocked bald-terrace staircase model, raw pixel dither/grain separation, temporal contour flicker, contiguous `[range][severity]` segmentation, AviSynth `ReplaceFramesSimple` `--ranges` export, and `--trace` CSV / `--json` schemas.
 - **[CLI Reference & Workflows](CLI-Reference-and-Workflows)**  
-  Commands (`fidelis check`, `fidelis info`, `fidelis update`), options (`--json`, `--log`, `--backend`, `--decoder`, `--crop`, `--nits`, sampling), pre-flight auto-crop and frame-sync checks, and exit codes.
+  Commands (`fidelis check`, `fidelis band`, `fidelis info`, `fidelis update`), options (`--json`, `--log`, `--ref`, `--threshold`, `--ranges`, `--trace`, `--backend`, `--decoder`, `--crop`, `--nits`, sampling), pre-flight auto-crop and frame-sync checks, and exit codes.
 
 ## Reading a `fidelis check` Summary Line
 
 ```text
-Rank Encode                      Score  Verdict Tier                   CVVDP SSIMU2(M/P5)  Grain  Shad%   Peak
------------------------------------------------------------------------------------------------------------
-#1   z0.mkv                      91.85  Visually Transparent           9.842  92.6/89.3    94.8  97.2%   0.25
+Rank Encode                      Score  Verdict Tier                   CVVDP SSIMU2(M/P5)  Grain  Shad%   Peak  Band
+-----------------------------------------------------------------------------------------------------------------
+#1   z0.mkv                      91.85  Visually Transparent           9.842  92.6/89.3    94.8  97.2%   0.25  0.04
 ```
 
 - **Higher is better**: `Score` (`0–100`), `CVVDP` (`0–10 JOD`), `SSIMU2(M/P5)` (`<= 100`), `Grain` (`0–100`).
 - **Target `100.0%`**: `Shad%` (below `100%` means shadow grain loss; above `102%` indicates added shadow noise or sharpening).
-- **Lower is better**: `Peak` (`0.00` is identical; higher values indicate stronger localized perceptual defects).
+- **Lower is better**: `Peak` (`0.00` is identical; higher values indicate stronger localized perceptual defects) and `Band` (`0.00` is zero encoder-introduced banding in JND units).
 
 ## Maintainer Note
 

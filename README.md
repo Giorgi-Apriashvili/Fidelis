@@ -12,7 +12,7 @@
 
 **Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film & Blu-ray video encoding workflows. It grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a calibrated **`0.00 – 100.00` Transparency Scale**.
 
-Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(M/P5)`, `Grain`, `Shad%`, `Peak`), Content Profile weights, JSON fields, diagnostic thresholds, and CLI options are documented in the **[GitHub Wiki](https://github.com/Giorgi-Apriashvili/Fidelis/wiki)** (source in [`wiki/`](wiki/Home.md)).
+Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(M/P5)`, `Grain`, `Shad%`, `Peak`, `Band`), Content Profile weights, JSON fields, diagnostic thresholds, and CLI options are documented in the **[GitHub Wiki](https://github.com/Giorgi-Apriashvili/Fidelis/wiki)** (source in [`wiki/`](wiki/Home.md)).
 
 ---
 
@@ -23,6 +23,7 @@ Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(
   2. **6-Scale XYB `Ssimulacra2Analyzer`**: Linear-RGB downsampled 6-scale opsin XYB structural similarity with asymmetric ringing/blockiness vs. smoothing/detail-loss error maps (`L1` + `L4` norms).
   3. **Blu-ray 35mm `GrainTextureAnalyzer`**: Built for **grainy old 35mm Blu-ray film transfers** and **clean modern digital movies**. Evaluates 3-band Difference-of-Gaussians granularity retention, dark-shadow (`< 8%` linear luma) grain retention, `P5` worst-tile **bald-patch / SAO smearing** detection, consecutive-frame **sticky/frozen wallpaper grain** detection, and **anti-oversharpening** cheat penalties.
   4. **`ButteraugliAnalyzer` Localized Peak Guardrail**: Detects localized `16×16` worst-case defects (ruined credits/subtitles, localized macroblocking) hidden by full-frame averages.
+  5. **Spatio-Chromatic & Temporal `BandingAnalyzer` (`fidelis band` + `fidelis check`)**: ITU-R BT.1886 Annex 1 physical-nit Barten CSF JND modeling across achromatic luma and mesopic `RG`/`BY` chroma channels, raw unblurred `4x4` cell bald-plateau topology (separating grain/dither directly at the pixel level), 4-direction 3-ribbon (`20x4 px`) edge-blocked staircase marching up to `192 px`, and shot-cut-aware GOP contour flicker detection. Runs standalone (blind 1-to-N or `--ref` differential) with `[start end]` frame-range exports compatible with AviSynth `ReplaceFramesSimple`, and flags encoder-introduced banding inside `fidelis check`.
 - **Native AviSynth+ 3.7 (`.avs`) & Frame-Exact Container Support**:
   - Dynamically loads `avisynth.dll` (`C` ABI) directly, reading 8/10/12/14/16-bit planar YUV/RGB and AviSynth+ v8+ ITU-T H.273 frame properties (`_Matrix`, `_Transfer`, `_Primaries`, `_ColorRange`).
   - Opens `.mkv`/`.mp4` via in-memory `BestSource` (`cachemode=0`, zero disk index clutter) / `L-SMASH` / `FFMS2`, with automatic FFmpeg stream and native `.y4m` fallback.
@@ -30,7 +31,7 @@ Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(
   - **Auto-Crop with Warning**: Automatically detects letterbox/pillarbox borders when comparing an uncropped source against a cropped encode, verifies spatial alignment (rejecting downscaled mismatches), applies zero-copy cropping, and logs a `[WARN]` notice.
   - **Frame-Sync Offset Detection**: Checks `±2` frame drift across random-access sources and warns/aligns automatically.
 - **1-to-N Multi-Threaded CPU + Vulkan GPU Compute Pipeline**:
-  - Decodes `source` once via double-buffered background async decoding and runs planar color conversion (`YUV/RGB -> LinearRGB + DKL + XYB`) plus all four psychovisual analyzers (`CVVDP`, 6-scale `SSIMULACRA2`, `GrainTexture`, and mutual-masked `Butteraugli`) entirely in `DEVICE_LOCAL` Vulkan 1.3 SPIR-V compute VRAM on a dedicated async-compute queue with `HOST_CACHED` staging buffers, minimizing CPU DDR5 memory traffic while preserving full multi-threaded AVX2 CPU fallback.
+  - Decodes `source` once via double-buffered background async decoding and runs planar color conversion (`YUV/RGB -> LinearRGB + DKL + XYB`) plus all five psychovisual analyzers (`CVVDP`, 6-scale `SSIMULACRA2`, `GrainTexture`, mutual-masked `Butteraugli`, and spatio-chromatic `Banding`) entirely in `DEVICE_LOCAL` Vulkan 1.3 SPIR-V compute VRAM on a dedicated async-compute queue with `HOST_CACHED` staging buffers, minimizing CPU DDR5 memory traffic while preserving full multi-threaded AVX2 CPU fallback.
 - **SDR Production Ready + HDR Hooks Wired**:
   - Full SDR BT.709/BT.601 BT.1886/sRGB support today, with `BT2020_NCL`, SMPTE ST.2084 `PQ_HDR10`, and ARIB STD-B67 `HLG` EOTF hooks already implemented and unit-tested.
 
@@ -110,6 +111,12 @@ fidelis check source.mkv enc1.mkv enc2.mkv
 # Rapid sample check (every 10th frame, first 200 samples)
 fidelis check source.avs enc1.mkv enc2.mkv --every 10 --frames 200
 
+# Detect banded scenes in a Blu-ray source or deband script and export AviSynth ReplaceFramesSimple ranges
+fidelis band source.avs --ranges ranges.txt --log --json band.json
+
+# Isolate encoder-introduced banding against a source with per-frame CSV trace
+fidelis band enc1.mkv enc2.mkv --ref source.avs --ranges intro_ranges/ --trace trace.csv
+
 # Inspect metadata, color properties, and detected film grain regime
 fidelis info source.avs
 ```
@@ -134,12 +141,12 @@ libs/
 ├── fidelis-core/     # 64-byte SIMD PlanarFrame, zero-copy CropRect subviews, VideoMetadata
 ├── fidelis-color/    # AVX2 YUV->Linear RGB (SDR + PQ/HLG hooks), XYB opsin, D65 DKL nits
 ├── fidelis-io/       # Dynamic AviSynth+ C-API loader, Y4M/FFmpeg readers, preflight auto-crop/sync
-├── fidelis-metrics/  # GaussianPyramid, Ssimulacra2, GrainTexture, Cvvdp (JOD), Butteraugli
+├── fidelis-metrics/  # GaussianPyramid, Ssimulacra2, GrainTexture, Cvvdp (JOD), Butteraugli, Banding
 ├── fidelis-compute/  # Headless Vulkan 1.3 compute engine + embedded SPIR-V shaders
-└── fidelis-grading/  # 1-to-N single-pass pipeline, 0-100 calibration, worst-scene diagnosis
+└── fidelis-grading/  # 1-to-N single-pass pipeline, 0-100 calibration, worst-scene & banding diagnosis
 apps/
-└── fidelis-cli/      # Terminal CLI (`fidelis check` / `info` / `update`) + JSON & log exporters
+└── fidelis-cli/      # Terminal CLI (`fidelis check` / `band` / `info` / `update`) + JSON, log, ranges & CSV exporters
 tests/                # Parallel unit, Vulkan GPU parity, live AviSynth+, and CLI E2E suites
 ```
 
-Future modules—such as **Banding Detection (CAMBI+ / multiscale gradient contouring)**, **Ringing/Haloing**, and a **Native Desktop GUI** (scrubbable A/B error heatmap inspector)—build directly on `libfidelis` (`fidelis-io` random-access frames + `fidelis-metrics` + `fidelis-grading`) without modifying core pipelines.
+Future modules—such as **Ringing/Haloing Analysis** and a **Native Desktop GUI** (scrubbable A/B error heatmap inspector)—build directly on `libfidelis` (`fidelis-io` random-access frames + `fidelis-metrics` + `fidelis-grading`) without modifying core pipelines.

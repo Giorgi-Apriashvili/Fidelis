@@ -1,3 +1,4 @@
+#include "fidelis/grading/banding_analyzer.hpp"
 #include "fidelis/grading/transparency_grader.hpp"
 #include "fidelis_test.hpp"
 
@@ -309,4 +310,91 @@ FIDELIS_TEST(upper_bound_high_resolution_discrimination_and_tiers) {
   REQUIRE(r1.transparency_score >= 92.0);
   REQUIRE(r2.tier != r0.tier);
   REQUIRE(r3.tier != r1.tier);
+}
+
+FIDELIS_TEST(banding_analyzer_and_grader_banding_integration) {
+  class GradientSceneSource final : public IVideoSource {
+   public:
+    GradientSceneSource(int w, int h, int frames, bool quantize_mid_scene)
+        : quant_(quantize_mid_scene) {
+      meta_.width = w; meta_.height = h; meta_.num_frames = frames;
+      meta_.fps_num = 24; meta_.fps_den = 1;
+      meta_.format = PixelFormat::YUV420; meta_.sample_type = SampleType::UInt8;
+      meta_.bit_depth = 8; meta_.matrix = ColorMatrix::BT709;
+      meta_.transfer = ColorTransfer::BT709; meta_.range = ColorRange::Limited;
+    }
+    const VideoMetadata& metadata() const noexcept override { return meta_; }
+    bool is_random_access() const noexcept override { return true; }
+    std::string backend_description() const override { return "GradientScene"; }
+    std::expected<void, std::string> read_frame(int idx, PlanarFrame& out) override {
+      out.allocate(meta_.width, meta_.height, meta_.format, meta_.sample_type, meta_.bit_depth);
+      const int w = meta_.width, h = meta_.height;
+      const bool band_shot = quant_ && (idx >= 4 && idx < 10);
+      for (int y = 0; y < h; ++y) {
+        auto* row = out.data(0) + y * out.stride(0);
+        for (int x = 0; x < w; ++x) {
+          const float t = static_cast<float>(x) / static_cast<float>(w - 1);
+          float v = 42.0f + t * 90.0f;
+          if (band_shot) v = 42.0f + std::floor(t * 9.0f + 0.5f) * 10.0f;
+          row[x] = static_cast<uint8_t>(std::clamp(std::lround(v), 16L, 235L));
+        }
+      }
+      for (int p = 1; p <= 2; ++p) {
+        for (int y = 0; y < out.plane_height(p); ++y) {
+          std::fill_n(out.data(p) + y * out.stride(p), out.plane_width(p), uint8_t{128});
+        }
+      }
+      return {};
+    }
+   private:
+    VideoMetadata meta_;
+    bool quant_;
+  };
+
+  GradientSceneSource clean_src(256, 128, 14, false);
+  GradientSceneSource banded_enc(256, 128, 14, true);
+
+  // 1. Standalone BandingAnalyzer GPU vs CPU parity (blind + --ref)
+  BandingOptions bo_gpu; bo_gpu.backend = ComputeBackendPref::Auto; bo_gpu.keep_frame_trace = true;
+  BandingOptions bo_cpu; bo_cpu.backend = ComputeBackendPref::Cpu; bo_cpu.keep_frame_trace = true;
+  std::vector<std::pair<std::string, IVideoSource*>> ins = {{"clean", &clean_src}, {"banded", &banded_enc}};
+
+  auto bg = analyze_banding(nullptr, "", ins, bo_gpu);
+  auto bc = analyze_banding(nullptr, "", ins, bo_cpu);
+  REQUIRE(bg.has_value() && bc.has_value());
+  REQUIRE(bg->reports.size() == 2 && bc->reports.size() == 2);
+  REQUIRE(bg->reports[0].input_path == "clean");
+  REQUIRE(bg->reports[0].banding_score > 96.0);
+  REQUIRE(bg->reports[0].banded_ranges.empty());
+  REQUIRE(bg->reports[1].input_path == "banded");
+  REQUIRE(bg->reports[1].banding_score < 85.0);
+  REQUIRE(bg->reports[1].banded_ranges.size() == 1);
+  REQUIRE(bg->reports[1].banded_ranges[0].start_frame == 4);
+  REQUIRE(bg->reports[1].banded_ranges[0].end_frame == 9);
+  REQUIRE(bg->reports[1].frame_trace.size() == 14);
+  REQUIRE_NEAR(bg->reports[1].banding_score, bc->reports[1].banding_score, 0.5);
+  REQUIRE_NEAR(bg->reports[1].severity_mean, bc->reports[1].severity_mean, 0.06);
+
+  // 2. Reference-differential mode: banded_enc vs banded_enc => 0 introduced; vs clean_src => range 4..9
+  std::vector<std::pair<std::string, IVideoSource*>> ref_in = {{"banded", &banded_enc}};
+  auto bref_same = analyze_banding(&banded_enc, "banded_src", ref_in, bo_gpu);
+  auto bref_diff = analyze_banding(&clean_src, "clean_src", ref_in, bo_gpu);
+  REQUIRE(bref_same.has_value() && bref_diff.has_value());
+  REQUIRE(bref_same->reports[0].introduced_mean < 0.05);
+  REQUIRE(bref_same->reports[0].banded_ranges.empty());
+  REQUIRE(bref_diff->reports[0].introduced_p95 > 1.8);
+  REQUIRE(bref_diff->reports[0].banded_ranges.size() == 1);
+  REQUIRE(bref_diff->reports[0].banded_ranges[0].start_frame == 4);
+  REQUIRE(bref_diff->reports[0].banded_ranges[0].end_frame == 9);
+
+  // 3. TransparencyGrader integration catches encoder-introduced banding on GPU and CPU
+  GradeOptions go_gpu; go_gpu.backend = ComputeBackendPref::Auto;
+  GradeOptions go_cpu; go_cpu.backend = ComputeBackendPref::Cpu;
+  auto gg = grade_encodes(clean_src, ref_in, go_gpu);
+  auto gc = grade_encodes(clean_src, ref_in, go_cpu);
+  REQUIRE(gg.has_value() && gc.has_value());
+  REQUIRE(gg->reports[0].banding_intro_jnd > 1.5);
+  REQUIRE(!gg->reports[0].banded_ranges.empty());
+  REQUIRE_NEAR(gg->reports[0].banding_intro_jnd, gc->reports[0].banding_intro_jnd, 0.08);
+  REQUIRE_NEAR(gg->reports[0].transparency_score, gc->reports[0].transparency_score, 0.25);
 }

@@ -1,3 +1,4 @@
+#include "fidelis/compute/vulkan_banding_pipeline.hpp"
 #include "fidelis/compute/vulkan_engine.hpp"
 #include "fidelis/compute/vulkan_full_pipeline.hpp"
 #include "fidelis/core/thread_pool.hpp"
@@ -280,6 +281,11 @@ FIDELIS_TEST(vulkan_full_pipeline_all_metrics_and_formats_cpu_parity) {
     // CPU oracle histories
     fidelis::metrics::CvvdpTemporalState cpu_src_cv, cpu_dist_cv;
     fidelis::metrics::PlaneF prev_src_hf, prev_dist_hf;
+    fidelis::metrics::BandingScratch bsc_s, bsc_d;
+    fidelis::metrics::BandingTemporalState btemp_s, btemp_d;
+    fidelis::metrics::BandingConfig bcfg;
+    bcfg.peak_nits = cv_cfg.peak_nits; bcfg.black_nits = cv_cfg.black_nits;
+    bcfg.fps = cv_cfg.fps; bcfg.transfer = cv_cfg.transfer;
 
     int done = 0;
     while (done < nframes) {
@@ -312,6 +318,7 @@ FIDELIS_TEST(vulkan_full_pipeline_all_metrics_and_formats_cpu_parity) {
         REQUIRE_NEAR(gid.gr.grain_score, 100.0, 1e-4);
         REQUIRE_NEAR(gid.bu.norm3_distance, 0.0, 1e-5);
         REQUIRE_NEAR(gid.bu.peak_local_distance, 0.0, 1e-5);
+        REQUIRE_NEAR(gid.band.introduced_jnd, 0.0, 1e-4);
 
         // Compare distorted encode against CPU reference oracle
         Image3F s_rgb, d_rgb;
@@ -332,12 +339,16 @@ FIDELIS_TEST(vulkan_full_pipeline_all_metrics_and_formats_cpu_parity) {
         prev_dist_hf = std::move(cur_dist_hf);
 
         const auto& gd = gpu_res[1][static_cast<size_t>(b)];
+        auto cpu_band = fidelis::metrics::evaluate_banding_pair_cpu(
+            s_rgb, d_rgb, bcfg, bsc_s, bsc_d, &btemp_s, &btemp_d, 1);
         REQUIRE_NEAR(gd.cv.jod, cpu_cv.jod, 0.05);
         REQUIRE_NEAR(gd.s2.score, cpu_s2.score, 0.35);
         REQUIRE_NEAR(gd.gr.grain_score, cpu_gr.grain_score, 0.50);
         REQUIRE_NEAR(gd.gr.temporal_refresh_ratio, cpu_gr.temporal_refresh_ratio, 0.02);
         REQUIRE_NEAR(gd.bu.norm3_distance, cpu_bu.norm3_distance, 0.005);
         REQUIRE_NEAR(gd.bu.peak_local_distance, cpu_bu.peak_local_distance, 0.005);
+        REQUIRE_NEAR(gd.band.severity_jnd, cpu_band.severity_jnd, 0.06);
+        REQUIRE_NEAR(gd.band.introduced_jnd, cpu_band.introduced_jnd, 0.06);
       }
       done += cnt;
     }
@@ -346,4 +357,116 @@ FIDELIS_TEST(vulkan_full_pipeline_all_metrics_and_formats_cpu_parity) {
   check_format(fidelis::core::PixelFormat::YUV420, fidelis::core::SampleType::UInt8, 8, 12);
   check_format(fidelis::core::PixelFormat::YUV420, fidelis::core::SampleType::UInt16, 10, 4);
   check_format(fidelis::core::PixelFormat::PlanarRGB, fidelis::core::SampleType::UInt8, 8, 4);
+}
+
+FIDELIS_TEST(vulkan_banding_pipeline_cpu_parity) {
+  auto bp = VulkanBandingPipeline::try_create();
+  if (!bp || !bp->is_available()) {
+    std::cout << "  [SKIP] No Vulkan device available on this host\n";
+    return;
+  }
+
+  const int w = 256, h = 128, nframes = 10;
+  fidelis::core::VideoMetadata meta;
+  meta.width = w; meta.height = h; meta.num_frames = nframes;
+  meta.fps_num = 24; meta.fps_den = 1;
+  meta.format = fidelis::core::PixelFormat::YUV420;
+  meta.sample_type = fidelis::core::SampleType::UInt8;
+  meta.bit_depth = 8;
+  meta.matrix = fidelis::core::ColorMatrix::BT709;
+  meta.transfer = fidelis::core::ColorTransfer::BT709;
+  meta.range = fidelis::core::ColorRange::Limited;
+
+  auto make_yuv_frame = [&](int mode) {
+    fidelis::core::PlanarFrame f;
+    f.allocate(w, h, meta.format, meta.sample_type, meta.bit_depth);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const float t = static_cast<float>(x) / static_cast<float>(w - 1);
+        float yv = 60.0f + t * 110.0f;
+        if (mode == 1) {
+          // Quantized luma staircase (10 bands)
+          yv = 60.0f + std::floor(t * 10.0f + 0.5f) * 11.0f;
+        } else if (mode == 2) {
+          // Constant luma for pure chroma banding test
+          yv = 110.0f;
+        }
+        f.data(0)[static_cast<size_t>(y) * f.stride(0) + x] =
+            static_cast<uint8_t>(std::clamp(std::lround(yv), 16L, 235L));
+      }
+    }
+    const int cw = f.plane_width(1), ch = f.plane_height(1);
+    for (int y = 0; y < ch; ++y) {
+      for (int x = 0; x < cw; ++x) {
+        const float t = static_cast<float>(x) / static_cast<float>(cw - 1);
+        float u = 128.0f, v = 128.0f;
+        if (mode == 2) {
+          const float q = std::floor(t * 9.0f + 0.5f) / 9.0f;
+          u = 100.0f + q * 56.0f;
+          v = 156.0f - q * 56.0f;
+        }
+        f.data(1)[static_cast<size_t>(y) * f.stride(1) + x] = static_cast<uint8_t>(std::lround(u));
+        f.data(2)[static_cast<size_t>(y) * f.stride(2) + x] = static_cast<uint8_t>(std::lround(v));
+      }
+    }
+    return f;
+  };
+
+  std::vector<fidelis::core::PlanarFrame> ref_all, luma_band_all, chroma_band_all;
+  for (int i = 0; i < nframes; ++i) {
+    ref_all.push_back(make_yuv_frame(0));
+    // Alternate to exercise temporal state across 2 batches (6 + 4 frames)
+    luma_band_all.push_back(make_yuv_frame((i % 3 == 0) ? 0 : 1));
+    chroma_band_all.push_back(make_yuv_frame(2));
+  }
+
+  fidelis::metrics::BandingConfig cfg;
+  cfg.peak_nits = 100.0f; cfg.fps = 24.0; cfg.transfer = meta.transfer;
+  fidelis::core::ThreadPool pool(4);
+  fidelis::core::CropRect crop{0, 0, w, h};
+  std::vector<fidelis::core::VideoMetadata> imetas = {meta, meta};
+
+  fidelis::metrics::BandingScratch sc_r, sc_l, sc_c;
+  fidelis::metrics::BandingTemporalState ts_r1, ts_r2, ts_l, ts_c;
+  bp->reset_temporal_state();
+
+  int done = 0;
+  while (done < nframes) {
+    const int cnt = std::min(6, nframes - done);
+    std::vector<fidelis::core::PlanarFrame> bref(static_cast<size_t>(cnt));
+    std::vector<std::vector<fidelis::core::PlanarFrame>> bin(2);
+    bin[0].resize(static_cast<size_t>(cnt));
+    bin[1].resize(static_cast<size_t>(cnt));
+    for (int b = 0; b < cnt; ++b) {
+      auto rv = ref_all[static_cast<size_t>(done + b)].cropped_view(crop);
+      auto lv = luma_band_all[static_cast<size_t>(done + b)].cropped_view(crop);
+      auto cv = chroma_band_all[static_cast<size_t>(done + b)].cropped_view(crop);
+      REQUIRE(rv.has_value() && lv.has_value() && cv.has_value());
+      bref[static_cast<size_t>(b)] = std::move(*rv);
+      bin[0][static_cast<size_t>(b)] = std::move(*lv);
+      bin[1][static_cast<size_t>(b)] = std::move(*cv);
+    }
+
+    std::vector<std::vector<fidelis::metrics::BandingFrameResult>> gres;
+    REQUIRE(bp->evaluate_batch(cnt, 1, crop, &bref, &meta, bin, imetas, cfg, pool, gres));
+    REQUIRE(gres.size() == 2 && gres[0].size() == static_cast<size_t>(cnt));
+
+    for (int b = 0; b < cnt; ++b) {
+      Image3F r_rgb, l_rgb, c_rgb;
+      convert_to_linear_rgb(ref_all[static_cast<size_t>(done + b)], meta, r_rgb);
+      convert_to_linear_rgb(luma_band_all[static_cast<size_t>(done + b)], meta, l_rgb);
+      convert_to_linear_rgb(chroma_band_all[static_cast<size_t>(done + b)], meta, c_rgb);
+
+      auto cpu_l = fidelis::metrics::evaluate_banding_pair_cpu(r_rgb, l_rgb, cfg, sc_r, sc_l, &ts_r1, &ts_l, 1);
+      auto cpu_c = fidelis::metrics::evaluate_banding_pair_cpu(r_rgb, c_rgb, cfg, sc_r, sc_c, &ts_r2, &ts_c, 1);
+
+      REQUIRE_NEAR(gres[0][static_cast<size_t>(b)].severity_jnd, cpu_l.severity_jnd, 0.06);
+      REQUIRE_NEAR(gres[0][static_cast<size_t>(b)].introduced_jnd, cpu_l.introduced_jnd, 0.06);
+      REQUIRE_NEAR(gres[0][static_cast<size_t>(b)].banding_score, cpu_l.banding_score, 0.40);
+      REQUIRE_NEAR(gres[1][static_cast<size_t>(b)].chroma_jnd, cpu_c.chroma_jnd, 0.06);
+      REQUIRE_NEAR(gres[1][static_cast<size_t>(b)].severity_jnd, cpu_c.severity_jnd, 0.06);
+      REQUIRE(gres[1][static_cast<size_t>(b)].chroma_jnd > 1.0);
+    }
+    done += cnt;
+  }
 }
