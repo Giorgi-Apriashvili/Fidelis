@@ -1,0 +1,179 @@
+# Fidelis Check — Metrics, Terms & Scaling
+
+Reference for every header field, table column, JSON field, calibration curve, and diagnostic label produced by `fidelis check`.
+
+## Example Output
+
+```text
+=====================================================================================
+Fidelis v0.1.0 | Source: Source.avs (1920x804, 23.976 fps, 8-bit, AviSynth+ (.avs))
+Compute: Vulkan (NVIDIA GeForce RTX 4090) + AVX2 (32T) | Content Profile: Fine Grain | Evaluated: 4200 frames
+Date: 2026-12-16 01:05:10
+=====================================================================================
+
+Rank Encode                      Score  Verdict Tier                   CVVDP SSIMU2(M/P5)  Grain  Shad%   Peak
+-----------------------------------------------------------------------------------------------------------
+#1   z0.mkv                      95.53  Archival / Flicker Transparent   9.842  92.6/89.3    96.4  97.2%   0.25
+
+Worst Scene Windows (Diagnostic Breakdown):
+  z0.mkv
+    [00:01:01.061 | frames  1464-1487 ] score  93.20 - General structural compression loss
+```
+
+---
+
+## Report Header Fields
+
+| Field | Meaning |
+| :--- | :--- |
+| `Source` | Source filename, active dimensions (`WxH`), frame rate, bit depth, and active decoder backend (`AviSynth+ (.avs)`, `AviSynth+ (BestSource/...)`, `FFmpeg Stream`, or `Native Y4M`). |
+| `Compute` | Execution backend: `Vulkan (<GPU>) + AVX2 (<N>T)` when Vulkan 1.3 compute shaders handle 6-scale SSIMULACRA2 and Butteraugli alongside `<N>` AVX2 CPU threads, or `CPU AVX2 (<N>T)` when running pure CPU. |
+| `Content Profile` | Dominant film-grain regime voted across evaluated frames (see [Content Profiles & Pillar Weights](#content-profiles--pillar-weights)). |
+| `Evaluated` | Total sampled frames evaluated after `--start`, `--frames`, and `--every`. |
+| `Date` | Local wall-clock timestamp (`YYYY-MM-DD HH:MM:SS`) recorded in console and `--log` reports. |
+
+---
+
+## Summary Table Columns at a Glance
+
+| Column | JSON Key(s) | Native Range | Lossless Value | Direction |
+| :--- | :--- | :--- | :--- | :--- |
+| `Rank` | `rank` | `1..N` | `#1` | Sorted by `Score` descending |
+| `Encode` | `encode` | Filename | — | Truncated at 24 chars in table |
+| `Score` | `transparency_score` | `0.00 – 100.00` | `100.00` | Higher is better |
+| `Verdict Tier` | `tier` | 5 tiers | `Archival / Flicker Transparent` | Derived from `Score` |
+| `CVVDP` | `cvvdp_jod_mean` | `0.000 – 10.000` JOD | `10.000` | Higher is better |
+| `SSIMU2(M/P5)` | `ssimulacra2_mean`, `ssimulacra2_p5` | `-inf .. 100.0` | `100.0 / 100.0` | Higher is better |
+| `Grain` | `grain_fidelity` | `0.0 – 100.0` | `100.0` | Higher is better |
+| `Shad%` | `shadow_grain_retention` | `0.0% – 100.0%+` | `100.0%` (`1.0000`) | Target `100.0%` (`< 100%` loss, `> 103%` boost) |
+| `Peak` | `butteraugli_peak_p99` | `0.00+` distance | `0.00` | **Lower is better** |
+
+---
+
+## Detailed Term & Scaling Definitions
+
+### `Score` (`transparency_score`, `0.00 – 100.00`)
+
+Composite transparency grade combining four psychovisual pillars (`CVVDP`, `SSIMU2`, `Grain`, and `Peak`).
+
+1. **Per-frame calibrated fusion**: Each metric is mapped onto a `0–100` sub-grade (`G_cv`, `G_s2`, `G_gr`, `G_pk`) and combined using the frame's Content Profile weights:
+   ```text
+   frame_score = clamp(w_cv * G_cv + w_s2 * G_s2 + w_gr * G_gr + w_pk * G_pk - 0.45 * oversharpen_penalty, 0, 100)
+   ```
+   Frames with zero measurable distortion (`SSIMU2 >= 99.9999`, `CVVDP >= 9.9999`, `Peak < 1e-6`) receive an exact `100.00`.
+2. **Scene-window pooling (~1 second per window)**: Evaluated frames are grouped into consecutive windows of `round(fps / stride)` frames (e.g., 24 frames at 23.976 fps with `--every 1`). Each window's score is the mean of its frame scores.
+3. **Tail-weighted encode score**: Window scores are pooled across the clip so isolated damaged scenes pull the final score down:
+   ```text
+   Score = 0.65 * HarmonicMean(windows) + 0.25 * P5(windows) + 0.10 * P1(windows)
+   ```
+
+### `Verdict Tier` (`tier`)
+
+| `Score` Range | Verdict Tier | Interpretation |
+| :--- | :--- | :--- |
+| `95.00 – 100.00` | **Archival / Flicker Transparent** | Indistinguishable even in 1:1 rapid toggle; film grain and dark shadows remain intact. |
+| `85.00 – 94.99` | **Visually Transparent** | Indistinguishable in normal playback and standard 1:1 inspection. |
+| `70.00 – 84.99` | **Near-Transparent** | Minor grain softening, localized bald patches, or subtle pause-inspection differences. |
+| `50.00 – 69.99` | **Perceptible Loss** | Noticeable compression artifacts, shadow grain loss, or sticky grain in playback. |
+| `0.00 – 49.99` | **Degraded / Non-Transparent** | Obvious blocking, smearing, flicker, or structural damage. |
+
+### `CVVDP` (`cvvdp_jod_mean` / `cvvdp_jod_p5`, `0.000 – 10.000` JOD)
+
+ColorVideoVDP spatio-temporal metric built on `castleCSF` in Just-Objectionable-Difference (JOD) units:
+
+- Converts frames into physical display luminance (`--nits`, default `100.0 cd/m²` peak white, `0.05 cd/m²` black floor, `60 PPD`) and D65 opponent channels: sustained achromatic (`Ach`), 4-frame transient temporal achromatic (`Ach` flicker), red-green (`RG`), and yellow-blue (`YB`), with phase-uncertain contrast masking.
+- **Scale**: `10.000` is lossless. A `1.0 JOD` drop (`9.000`) corresponds to roughly 75% observer detection probability under studio reference viewing. Catches keyframe/B-frame flicker pumping, chroma bleed, and dark-scene quantization.
+- **Piecewise-linear calibration (`CVVDP JOD -> G_cv`)**:
+
+| CVVDP JOD | `<= 5.00` | `8.00` | `9.00` | `9.50` | `9.85` | `10.00` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Sub-grade `G_cv` | `0` | `45` | `70` | `85` | `95` | `100` |
+
+### `SSIMU2(M/P5)` (`ssimulacra2_mean` / `ssimulacra2_p5`, `-inf .. 100.0`)
+
+6-scale linear-RGB downsampled SSIMULACRA2 computed in perceptual opsin `XYB` space:
+
+- Displays **`Mean / P5`** in the table: average frame score across the clip alongside the 5th-percentile worst frames (JSON also exports `ssimulacra2_p1`).
+- Computes structural similarity plus asymmetric artifact maps separating ringing/blockiness (spurious high-frequency edges) from detail-smoothing loss using `L1` and `L4` norms.
+- **Scale**: `100.0` is lossless; values can drop below `0` on heavily damaged frames.
+- **Piecewise-linear calibration (`SSIMU2 -> G_s2`)**:
+
+| SSIMU2 Score | `<= 0.0` | `50.0` | `72.0` | `84.0` | `90.0` | `100.0` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Sub-grade `G_s2` | `0` | `45` | `70` | `85` | `95` | `100` |
+
+### `Grain` (`grain_fidelity`, `0.0 – 100.0`)
+
+Film-grain and high-frequency texture fidelity score (`100.0` = exact grain preservation):
+
+- Converts linear luma to cube-root perceptual luma (`cbrt(Y + 1e-4)`), decomposes into 3 Difference-of-Gaussians bands (`fine`: `perc - G(1.0)`, `medium`: `G(1.0) - G(2.2)`, `coarse`: `G(2.2) - G(4.5)`), and evaluates `32x32` tiles while masking out hard object edges via a Sobel gradient mask.
+- Starts at `100.0` and subtracts penalties for:
+  - Fine, medium, and coarse band energy loss (`retention < 1.0`) or artificial boosting (`retention > 1.03`),
+  - Dark-shadow grain loss (`Shad%`),
+  - Localized bald patches (`bald_patch_p5 < 0.90`),
+  - Sticky/frozen temporal grain (`temporal_grain_refresh < 0.85`),
+  - High-frequency oversharpening (`fine_retention > 1.07`, adding up to `35.0` penalty points).
+
+### `Shad%` (`shadow_grain_retention`, `0.0% – 100.0%+`)
+
+Dark-shadow film grain retention percentage (exported in JSON as a `0.0 – 1.0+` ratio):
+
+- Measures combined fine + medium grain RMS retention (`0.55 * fine_rms + 0.45 * med_rms`) strictly across `32x32` non-edge tiles whose source mean linear luminance is `< 0.08` (`< 8%` linear light).
+- **Scale**: `100.0%` (`1.0000`) means shadow grain energy matches the source. Below `100%` indicates shadow grain stripping (common under aggressive AQ/psy-rd starvation); `< 78.0%` triggers the `Shadow grain stripping` diagnosis. Values `> 103%` indicate added shadow noise or ringing.
+
+### `Peak` (`butteraugli_peak_p99`, `0.00+` — lower is better)
+
+Localized `16x16` worst-tile Butteraugli perceptual distance guardrail:
+
+- Computes mutual-masked opsin `XYB` error per frame and takes the worst `16x16` tile distance per frame; the summary column reports the **99th percentile (`P99`)** across all evaluated frames so isolated localized defects (smeared subtitles/credits, localized macroblocking) are exposed even when full-frame averages look high.
+- **Scale**: **`0.00` is lossless and lower is better**. Values `< 1.0` are generally transparent; values `> 2.0` indicate clearly visible localized artifacts.
+- **Piecewise-linear calibration (`Peak -> G_pk`)**:
+
+| Peak Distance | `0.00` | `0.80` | `1.25` | `2.00` | `3.50` | `>= 6.00` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Sub-grade `G_pk` | `100` | `96` | `88` | `72` | `45` | `0` |
+
+---
+
+## Content Profiles & Pillar Weights
+
+Fidelis measures the source frame's non-edge high-frequency RMS (`source_grain_sigma`) to classify each frame's `GrainRegime` and adjust pillar weights automatically:
+
+| Content Profile | Source Grain `sigma` | `CVVDP` (`w_cv`) | `SSIMU2` (`w_s2`) | `Grain` (`w_gr`) | `Peak` (`w_pk`) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Clean Digital** | `< 0.0045` | `40%` | `35%` | `10%` | `15%` |
+| **Fine Grain** | `0.0045 – 0.0115` | `36%` | `30%` | `22%` | `12%` |
+| **Medium Film Grain** | `0.0115 – 0.0220` | `33%` | `25%` | `32%` | `10%` |
+| **Heavy 35mm Film Grain** | `>= 0.0220` | `33%` | `25%` | `32%` | `10%` |
+
+---
+
+## Additional JSON-Only Metrics (`--json`)
+
+| JSON Field | Range | Meaning |
+| :--- | :--- | :--- |
+| `cvvdp_jod_p5` | `0.000 – 10.000` | 5th-percentile worst-frame CVVDP JOD score. |
+| `ssimulacra2_p1` | `-inf .. 100.0` | 1st-percentile worst-frame SSIMULACRA2 score. |
+| `bald_patch_p5` | `0.0000 – 1.0000+` | Mean across frames of the 5th-percentile `32x32` tile grain retention; catches localized SAO/deblocking smearing. |
+| `temporal_grain_refresh` | `0.0000 – 1.0000+` | Ratio of frame-to-frame non-edge HF `L1` variation (`encode / source`); `1.0` = organic grain motion, `< 0.65` = sticky/frozen "wallpaper" grain. |
+| `oversharpen_penalty` | `0.0 – 35.0` | Penalty applied when `fine_retention > 1.07` (`min(35, (fine_retention - 1.07) * 55)`), guarding against sharpening cheats. |
+| `butteraugli_3norm` | `0.0000+` | Frame-mean Butteraugli 3-norm spatial error distance (lower is better). |
+
+---
+
+## Worst Scene Windows (Diagnostic Breakdown)
+
+The console and `--log` report show the **3 lowest-scoring ~1-second scene windows** per encode (`--json` stores up to **5**), formatted as `[HH:MM:SS.mmm | frames start-end] score XX.XX - <Diagnosis>`.
+
+Each window is assigned the first matching primary diagnosis in priority order:
+
+| Priority | Diagnosis Label | Trigger Threshold (Window Mean) |
+| :---: | :--- | :--- |
+| 1 | `Artificial oversharpening / HF boost` | `oversharpen_penalty > 4.0` |
+| 2 | `Sticky / frozen temporal grain` | `temporal_grain_refresh < 0.65` |
+| 3 | `Shadow grain stripping` | `shadow_grain_retention < 0.78` (`Shad% < 78.0%`) |
+| 4 | `Localized bald patch / smearing` | `bald_patch_p5 < 0.78` |
+| 5 | `Temporal flicker / quantizer pumping` | `transient_flicker_dist > 0.35` |
+| 6 | `Localized peak defect` | `butteraugli_peak > 2.2` |
+| 7 | `Ringing / blockiness artifact` | `ringing_artifact > 0.12` |
+| 8 | `General structural compression loss` | Default when none of the above single thresholds trips |
