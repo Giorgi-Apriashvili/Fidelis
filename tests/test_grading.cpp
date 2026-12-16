@@ -140,13 +140,21 @@ FIDELIS_TEST(parallel_multithreaded_determinism_and_1080p_speed) {
 
   GradeOptions o1; o1.num_threads = 1; o1.backend = ComputeBackendPref::Auto;
   GradeOptions o16; o16.num_threads = 16; o16.backend = ComputeBackendPref::Auto;
+  GradeOptions o_cpu; o_cpu.num_threads = 16; o_cpu.backend = ComputeBackendPref::Cpu;
   auto r1 = grade_encodes(src, list, o1);
   auto r16 = grade_encodes(src, list, o16);
-  REQUIRE(r1.has_value() && r16.has_value());
+  auto r_cpu = grade_encodes(src, list, o_cpu);
+  REQUIRE(r1.has_value() && r16.has_value() && r_cpu.has_value());
   REQUIRE_NEAR(r1->reports[0].transparency_score, r16->reports[0].transparency_score, 1e-4);
   REQUIRE_NEAR(r1->reports[0].cvvdp_jod_mean, r16->reports[0].cvvdp_jod_mean, 1e-4);
   REQUIRE_NEAR(r1->reports[0].ssimulacra2_mean, r16->reports[0].ssimulacra2_mean, 1e-4);
   REQUIRE_NEAR(r1->reports[0].temporal_grain_refresh, r16->reports[0].temporal_grain_refresh, 1e-4);
+  REQUIRE_NEAR(r16->reports[0].transparency_score, r_cpu->reports[0].transparency_score, 0.08);
+  REQUIRE_NEAR(r16->reports[0].cvvdp_jod_mean, r_cpu->reports[0].cvvdp_jod_mean, 0.05);
+  REQUIRE_NEAR(r16->reports[0].ssimulacra2_mean, r_cpu->reports[0].ssimulacra2_mean, 0.35);
+  REQUIRE_NEAR(r16->reports[0].grain_fidelity_mean, r_cpu->reports[0].grain_fidelity_mean, 0.50);
+  REQUIRE_NEAR(r16->reports[0].temporal_grain_refresh, r_cpu->reports[0].temporal_grain_refresh, 0.02);
+  REQUIRE_NEAR(r16->reports[0].butteraugli_peak_p99, r_cpu->reports[0].butteraugli_peak_p99, 0.005);
 
   // Pre-rendered 1920x1080 source/encode measuring steady-state multi-threaded + RTX 4090 throughput
   class Cached1080pSource final : public IVideoSource {

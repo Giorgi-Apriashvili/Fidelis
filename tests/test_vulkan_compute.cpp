@@ -1,4 +1,9 @@
 #include "fidelis/compute/vulkan_engine.hpp"
+#include "fidelis/compute/vulkan_full_pipeline.hpp"
+#include "fidelis/core/thread_pool.hpp"
+#include "fidelis/metrics/butteraugli.hpp"
+#include "fidelis/metrics/cvvdp.hpp"
+#include "fidelis/metrics/grain_texture.hpp"
 #include "fidelis/metrics/ssimulacra2.hpp"
 #include "fidelis_test.hpp"
 
@@ -172,4 +177,173 @@ FIDELIS_TEST(vulkan_batched_staging_16_frames_cpu_parity) {
     auto cpu_s2 = fidelis::metrics::evaluate_ssimulacra2(cpu_pyr, encs[i]);
     REQUIRE_NEAR(res[i].ssimu2_score, cpu_s2.score, 0.25);
   }
+}
+
+FIDELIS_TEST(vulkan_full_pipeline_all_metrics_and_formats_cpu_parity) {
+  auto full = VulkanFullPipeline::try_create();
+  if (!full || !full->is_available()) {
+    if (const char* req = std::getenv("FIDELIS_REQUIRE_VULKAN"); req && req[0] != '\0') {
+      REQUIRE(full != nullptr && full->is_available());
+    }
+    std::cout << "  [SKIP] No Vulkan physical GPU available\n";
+    return;
+  }
+
+  auto make_planar = [](int w, int h, int idx, fidelis::core::PixelFormat fmt,
+                        fidelis::core::SampleType st, int bits, bool distort) {
+    fidelis::core::PlanarFrame f;
+    f.allocate(w, h, fmt, st, bits);
+    const int shift = (bits > 8) ? (bits - 8) : 0;
+    uint32_t rng = 9001u + static_cast<uint32_t>(idx) * 7919u;
+    auto write_px = [&](int p, int x, int y, float val) {
+      if (st == fidelis::core::SampleType::UInt8) {
+        f.data(p)[static_cast<size_t>(y) * f.stride(p) + x] =
+            static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+      } else {
+        auto* row = reinterpret_cast<uint16_t*>(f.data(p) + static_cast<size_t>(y) * f.stride(p));
+        row[x] = static_cast<uint16_t>(std::clamp(std::lround(val), 0L, (1L << bits) - 1L));
+      }
+    };
+    if (fmt == fidelis::core::PixelFormat::PlanarRGB) {
+      for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+          rng = rng * 1664525u + 1013904223u;
+          float g = (static_cast<float>(rng >> 16) / 65535.0f - 0.5f) * 20.0f;
+          float base_r = 50.0f + 120.0f * (static_cast<float>(x) / w);
+          float base_g = 60.0f + 110.0f * (static_cast<float>(y) / h);
+          float base_b = 70.0f + 90.0f * (1.0f - static_cast<float>(x) / w);
+          float gf = distort ? 0.65f : 1.0f;
+          float r = base_r + g * gf;
+          float gv = base_g + g * gf;
+          float b = base_b + g * gf;
+          if (distort) { r = std::round(r / 4.0f) * 4.0f; gv = std::round(gv / 4.0f) * 4.0f; }
+          write_px(0, x, y, r * (1 << shift));
+          write_px(1, x, y, gv * (1 << shift));
+          write_px(2, x, y, b * (1 << shift));
+        }
+      }
+    } else {
+      for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+          float bg = (x < w / 2) ? 48.0f : (96.0f + 50.0f * (static_cast<float>(x) / w));
+          float obj = (((x + idx * 2) / 24 + y / 24) & 1) ? 16.0f : -12.0f;
+          rng = rng * 1664525u + 1013904223u;
+          float g = (static_cast<float>(rng >> 16) / 65535.0f - 0.5f) * 24.0f;
+          float val = bg + obj + g * (distort ? 0.72f : 1.0f);
+          if (distort) val = std::round(val / 3.0f) * 3.0f;
+          val = std::clamp(val, 16.0f, 235.0f) * static_cast<float>(1 << shift);
+          write_px(0, x, y, val);
+        }
+      }
+      for (int p = 1; p <= 2; ++p) {
+        const int pw = f.plane_width(p), ph = f.plane_height(p);
+        for (int y = 0; y < ph; ++y) {
+          for (int x = 0; x < pw; ++x) {
+            float cval = (p == 1 ? 120.0f : 136.0f) + 12.0f * (static_cast<float>(x) / pw);
+            if (distort) cval += 2.0f;
+            write_px(p, x, y, std::clamp(cval, 16.0f, 240.0f) * static_cast<float>(1 << shift));
+          }
+        }
+      }
+    }
+    return f;
+  };
+
+  auto check_format = [&](fidelis::core::PixelFormat fmt, fidelis::core::SampleType st,
+                          int bits, int nframes) {
+    const int w = 160, h = 128;
+    fidelis::core::VideoMetadata meta;
+    meta.width = w; meta.height = h; meta.num_frames = nframes;
+    meta.fps_num = 24; meta.fps_den = 1;
+    meta.format = fmt; meta.sample_type = st; meta.bit_depth = bits;
+    meta.matrix = (fmt == fidelis::core::PixelFormat::PlanarRGB)
+                      ? fidelis::core::ColorMatrix::IdentityRGB
+                      : fidelis::core::ColorMatrix::BT709;
+    meta.transfer = fidelis::core::ColorTransfer::BT709;
+    meta.range = (fmt == fidelis::core::PixelFormat::PlanarRGB)
+                     ? fidelis::core::ColorRange::Full
+                     : fidelis::core::ColorRange::Limited;
+
+    std::vector<fidelis::core::PlanarFrame> src_all, id_all, dist_all;
+    for (int i = 0; i < nframes; ++i) {
+      src_all.push_back(make_planar(w, h, i, fmt, st, bits, false));
+      id_all.push_back(make_planar(w, h, i, fmt, st, bits, false));
+      dist_all.push_back(make_planar(w, h, i, fmt, st, bits, true));
+    }
+
+    fidelis::metrics::CvvdpConfig cv_cfg;
+    cv_cfg.peak_nits = 100.0f; cv_cfg.fps = 24.0; cv_cfg.transfer = meta.transfer;
+    fidelis::core::ThreadPool pool(4);
+    fidelis::core::CropRect crop{0, 0, w, h};
+    std::vector<fidelis::core::VideoMetadata> emetas = {meta, meta};
+
+    // CPU oracle histories
+    fidelis::metrics::CvvdpTemporalState cpu_src_cv, cpu_dist_cv;
+    fidelis::metrics::PlaneF prev_src_hf, prev_dist_hf;
+
+    int done = 0;
+    while (done < nframes) {
+      const int cnt = std::min(8, nframes - done);
+      std::vector<fidelis::core::PlanarFrame> bs(static_cast<size_t>(cnt));
+      std::vector<std::vector<fidelis::core::PlanarFrame>> be(2);
+      be[0].resize(static_cast<size_t>(cnt));
+      be[1].resize(static_cast<size_t>(cnt));
+      for (int b = 0; b < cnt; ++b) {
+        auto sv = src_all[static_cast<size_t>(done + b)].cropped_view(crop);
+        auto iv = id_all[static_cast<size_t>(done + b)].cropped_view(crop);
+        auto dv = dist_all[static_cast<size_t>(done + b)].cropped_view(crop);
+        REQUIRE(sv.has_value() && iv.has_value() && dv.has_value());
+        bs[static_cast<size_t>(b)] = std::move(*sv);
+        be[0][static_cast<size_t>(b)] = std::move(*iv);
+        be[1][static_cast<size_t>(b)] = std::move(*dv);
+      }
+
+      std::vector<fidelis::metrics::GrainRegime> regimes;
+      std::vector<std::vector<FullGpuFrameResult>> gpu_res;
+      REQUIRE(full->evaluate_batch(cnt, done, 1, crop, bs, meta, be, emetas, cv_cfg, pool,
+                                   regimes, gpu_res));
+      REQUIRE(gpu_res.size() == 2 && gpu_res[0].size() == static_cast<size_t>(cnt));
+
+      for (int b = 0; b < cnt; ++b) {
+        // Identical encode must be lossless
+        const auto& gid = gpu_res[0][static_cast<size_t>(b)];
+        REQUIRE_NEAR(gid.s2.score, 100.0, 1e-5);
+        REQUIRE_NEAR(gid.cv.jod, 10.0, 1e-5);
+        REQUIRE_NEAR(gid.gr.grain_score, 100.0, 1e-4);
+        REQUIRE_NEAR(gid.bu.norm3_distance, 0.0, 1e-5);
+        REQUIRE_NEAR(gid.bu.peak_local_distance, 0.0, 1e-5);
+
+        // Compare distorted encode against CPU reference oracle
+        Image3F s_rgb, d_rgb;
+        convert_to_linear_rgb(src_all[static_cast<size_t>(done + b)], meta, s_rgb);
+        convert_to_linear_rgb(dist_all[static_cast<size_t>(done + b)], meta, d_rgb);
+        cpu_src_cv.push_linear_rgb(s_rgb, cv_cfg);
+        cpu_dist_cv.push_linear_rgb(d_rgb, cv_cfg);
+        auto cpu_cv = fidelis::metrics::evaluate_cvvdp_step(cpu_src_cv, cpu_dist_cv, cv_cfg);
+        auto cpu_s2_pyr = fidelis::metrics::precompute_ssimulacra2_source(s_rgb);
+        auto cpu_s2 = fidelis::metrics::evaluate_ssimulacra2(cpu_s2_pyr, d_rgb);
+        auto cpu_bu = fidelis::metrics::evaluate_butteraugli(s_rgb, d_rgb);
+        auto cpu_gp = fidelis::metrics::precompute_grain_source(s_rgb);
+        fidelis::metrics::PlaneF cur_dist_hf;
+        auto cpu_gr = fidelis::metrics::evaluate_grain_texture(
+            cpu_gp, d_rgb, (done + b > 0) ? &prev_src_hf : nullptr,
+            (done + b > 0) ? &prev_dist_hf : nullptr, &cur_dist_hf);
+        prev_src_hf = std::move(cpu_gp.hf_combined);
+        prev_dist_hf = std::move(cur_dist_hf);
+
+        const auto& gd = gpu_res[1][static_cast<size_t>(b)];
+        REQUIRE_NEAR(gd.cv.jod, cpu_cv.jod, 0.05);
+        REQUIRE_NEAR(gd.s2.score, cpu_s2.score, 0.35);
+        REQUIRE_NEAR(gd.gr.grain_score, cpu_gr.grain_score, 0.50);
+        REQUIRE_NEAR(gd.gr.temporal_refresh_ratio, cpu_gr.temporal_refresh_ratio, 0.02);
+        REQUIRE_NEAR(gd.bu.norm3_distance, cpu_bu.norm3_distance, 0.005);
+        REQUIRE_NEAR(gd.bu.peak_local_distance, cpu_bu.peak_local_distance, 0.005);
+      }
+      done += cnt;
+    }
+  };
+
+  check_format(fidelis::core::PixelFormat::YUV420, fidelis::core::SampleType::UInt8, 8, 12);
+  check_format(fidelis::core::PixelFormat::YUV420, fidelis::core::SampleType::UInt16, 10, 4);
+  check_format(fidelis::core::PixelFormat::PlanarRGB, fidelis::core::SampleType::UInt8, 8, 4);
 }

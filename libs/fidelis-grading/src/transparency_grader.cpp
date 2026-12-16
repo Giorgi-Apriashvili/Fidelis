@@ -1,7 +1,7 @@
 #include "fidelis/grading/transparency_grader.hpp"
 
 #include "fidelis/color/color_pipeline.hpp"
-#include "fidelis/compute/vulkan_engine.hpp"
+#include "fidelis/compute/vulkan_full_pipeline.hpp"
 #include "fidelis/core/thread_pool.hpp"
 #include "fidelis/io/preflight.hpp"
 #include "fidelis/metrics/butteraugli.hpp"
@@ -333,10 +333,10 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
   session.source_backend = source.backend_description();
   session.threads_used = pool.num_threads();
 
-  std::unique_ptr<compute::VulkanComputeEngine> vk;
-  if (opts.backend != ComputeBackendPref::Cpu) vk = compute::VulkanComputeEngine::try_create();
-  if (vk && vk->is_available()) {
-    session.compute_backend = std::format("Vulkan ({}) + AVX2 ({}T)", vk->device_name(), pool.num_threads());
+  std::unique_ptr<compute::VulkanFullPipeline> vk_full;
+  if (opts.backend != ComputeBackendPref::Cpu) vk_full = compute::VulkanFullPipeline::try_create();
+  if (vk_full && vk_full->is_available()) {
+    session.compute_backend = std::format("Vulkan ({}) + AVX2 ({}T)", vk_full->device_name(), pool.num_threads());
   } else if (opts.backend == ComputeBackendPref::Vulkan) {
     return std::unexpected("Vulkan backend requested explicitly, but no Vulkan compute GPU was found");
   } else {
@@ -375,20 +375,32 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
   if (total_steps <= 0) return std::unexpected("No frames selected in requested range");
 
   const int n_enc = static_cast<int>(runtimes.size());
-  const int batch_size = std::min(total_steps, (encodes.size() == 1 && pool.num_threads() >= 16) ? 16 : 12);
-  // Use Vulkan GPU batching cleanly when single crop rect & pairs <= 16 (zero extra host RAM via direct staging)
-  const bool use_gpu_batch = (vk != nullptr && crop_caches.size() == 1 && batch_size * n_enc <= 16);
   const int gpu_w = crop_caches[0].rect.width;
   const int gpu_h = crop_caches[0].rect.height;
-  for (auto& cc : crop_caches) cc.init(batch_size);
-  for (auto& rt : runtimes) { rt.init(batch_size); rt.samples.reserve(static_cast<size_t>(total_steps)); }
+  const bool use_gpu_full = (vk_full != nullptr && vk_full->is_available() && crop_caches.size() == 1);
+  const int batch_size = use_gpu_full
+                             ? std::min(total_steps, vk_full->max_batch_frames(gpu_w, gpu_h))
+                             : std::min(total_steps, (encodes.size() == 1 && pool.num_threads() >= 16) ? 16 : 12);
 
-  std::vector<SpatialWorkspace> spatial_ws(static_cast<size_t>(batch_size));
-  for (auto& ws : spatial_ws) {
-    ws.src_rgb.resize(crop_caches.size());
-    ws.enc_rgb.resize(runtimes.size());
+  std::vector<core::VideoMetadata> enc_metas;
+  enc_metas.reserve(runtimes.size());
+  for (auto& rt : runtimes) {
+    rt.samples.reserve(static_cast<size_t>(total_steps));
+    enc_metas.push_back(rt.source->metadata());
   }
-  std::vector<metrics::CvvdpChannelScratch> cvvdp_ws(static_cast<size_t>(pool.num_threads()));
+
+  std::vector<SpatialWorkspace> spatial_ws;
+  std::vector<metrics::CvvdpChannelScratch> cvvdp_ws;
+  if (!use_gpu_full) {
+    for (auto& cc : crop_caches) cc.init(batch_size);
+    for (auto& rt : runtimes) rt.init(batch_size);
+    spatial_ws.resize(static_cast<size_t>(batch_size));
+    for (auto& ws : spatial_ws) {
+      ws.src_rgb.resize(crop_caches.size());
+      ws.enc_rgb.resize(runtimes.size());
+    }
+    cvvdp_ws.resize(static_cast<size_t>(pool.num_threads()));
+  }
   RawDecodeBatch raw_bufs[2];
   raw_bufs[0].init(batch_size, runtimes.size());
   raw_bufs[1].init(batch_size, runtimes.size());
@@ -401,6 +413,36 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
   std::array<int, 4> regime_votes{0, 0, 0, 0};
   const auto t0 = std::chrono::steady_clock::now();
   const bool parallel_io = (pool.num_threads() > 1);
+
+  auto record_frame_sample = [&](EncodeRuntime& rt, int f, const metrics::CvvdpFrameResult& cv,
+                                 const metrics::Ssimulacra2Result& s2,
+                                 const metrics::GrainFrameResult& gr,
+                                 const metrics::ButteraugliResult& bu) {
+    const double g_cv = map_cvvdp_grade(cv.jod);
+    const double g_s2 = map_ssimu2_grade(s2.score);
+    const double g_pk = map_peak_grade(bu.peak_local_distance);
+    const double g_gr = gr.grain_score;
+
+    double w_cv = 0.40, w_s2 = 0.35, w_gr = 0.10, w_pk = 0.15;
+    if (gr.regime == metrics::GrainRegime::Heavy35mmGrain ||
+        gr.regime == metrics::GrainRegime::MediumFilmGrain) {
+      w_cv = 0.33; w_s2 = 0.25; w_gr = 0.32; w_pk = 0.10;
+    } else if (gr.regime == metrics::GrainRegime::FineGrain) {
+      w_cv = 0.36; w_s2 = 0.30; w_gr = 0.22; w_pk = 0.12;
+    }
+    const bool zero_dist = (s2.score >= 99.9999 && cv.jod >= 9.9999 && bu.peak_local_distance < 1e-6);
+    const double comp = zero_dist
+                            ? 100.0
+                            : std::clamp(w_cv * g_cv + w_s2 * g_s2 + w_gr * g_gr + w_pk * g_pk -
+                                             gr.oversharpen_penalty * 0.45, 0.0, 100.0);
+    rt.samples.push_back({f, comp, cv.jod, s2.score, gr.grain_score, gr.shadow_grain_retention,
+                          gr.p5_tile_retention, gr.temporal_refresh_ratio, gr.oversharpen_penalty,
+                          bu.norm3_distance, bu.peak_local_distance, cv.transient_flicker_dist,
+                          s2.ringing_artifact, zero_dist});
+  };
+
+  std::vector<metrics::GrainRegime> gpu_regimes;
+  std::vector<std::vector<compute::FullGpuFrameResult>> gpu_results;
 
   int next_start_f = start_f;
   decode_raw_batch(raw_bufs[0], source, runtimes, next_start_f, stride, end_f, batch_size, parallel_io, 0);
@@ -416,7 +458,7 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
     const int count = raw.count;
     const int nxt_buf = 1 - cur_buf;
 
-    // Launch background async prefetch decode for the NEXT batch while CPU+GPU process THIS batch!
+    // Launch background async prefetch decode for the NEXT batch while GPU/CPU process THIS batch
     std::future<void> prefetch_fut;
     if (next_start_f < end_f) {
       int pf_start = next_start_f;
@@ -430,120 +472,100 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
       raw_bufs[nxt_buf].error.clear();
     }
 
-    const bool gpu_staged = use_gpu_batch && vk->begin_batch_staging(count * n_enc, gpu_w, gpu_h);
-    const int n_crops = static_cast<int>(crop_caches.size());
-    const int stride_1a = n_crops + n_enc;
-
-    // Phase 1a: Parallel LinearRGB + DKL + direct GPU staging pack (32 tasks for 16 frames)
-    pool.parallel_for(count * stride_1a, [&](int task, int) {
-      const int b = task / stride_1a;
-      const int slot = task % stride_1a;
-      auto& ws = spatial_ws[static_cast<size_t>(b)];
-      if (slot < n_crops) {
-        const size_t c_idx = static_cast<size_t>(slot);
-        auto& cc = crop_caches[c_idx];
-        const auto& sf = raw.src_frames[static_cast<size_t>(b)];
-        const core::PlanarFrame* active_src = &sf;
-        core::PlanarFrame cropped;
-        if (cc.rect.x != 0 || cc.rect.y != 0 || cc.rect.width != sf.width() || cc.rect.height != sf.height()) {
-          auto view = sf.cropped_view(cc.rect);
-          if (!view.has_value()) throw std::runtime_error(view.error());
-          cropped = std::move(*view);
-          active_src = &cropped;
-        }
-        color::convert_to_linear_rgb(*active_src, source.metadata(), ws.src_rgb[c_idx]);
-        color::linear_rgb_to_dklnits(ws.src_rgb[c_idx], cvvdp_cfg.peak_nits, cvvdp_cfg.black_nits,
-                                     cvvdp_cfg.transfer, cc.batch_dkl[static_cast<size_t>(b)]);
-        if (gpu_staged && c_idx == 0) {
-          for (int e = 0; e < n_enc; ++e) {
-            compute::VulkanComputeEngine::pack_linear_rgb(ws.src_rgb[0],
-                                                          vk->batch_src_staging_ptr(b * n_enc + e));
-          }
-        }
-      } else {
-        const size_t e = static_cast<size_t>(slot - n_crops);
-        auto& rt = runtimes[e];
-        color::convert_to_linear_rgb(raw.enc_frames[e][static_cast<size_t>(b)], rt.source->metadata(),
-                                     ws.enc_rgb[e]);
-        color::linear_rgb_to_dklnits(ws.enc_rgb[e], cvvdp_cfg.peak_nits, cvvdp_cfg.black_nits,
-                                     cvvdp_cfg.transfer, rt.batch_dkl[static_cast<size_t>(b)]);
-        if (gpu_staged) {
-          compute::VulkanComputeEngine::pack_linear_rgb(
-              ws.enc_rgb[e], vk->batch_enc_staging_ptr(b * n_enc + static_cast<int>(e)));
-        }
+    if (use_gpu_full) {
+      if (!vk_full->evaluate_batch(count, total_prev, stride, crop_caches[0].rect, raw.src_frames,
+                                   source.metadata(), raw.enc_frames, enc_metas, cvvdp_cfg, pool,
+                                   gpu_regimes, gpu_results)) {
+        return std::unexpected("Vulkan full GPU pipeline batch evaluation failed");
       }
-    });
-
-    // Submit staged DEVICE_LOCAL Vulkan batch (6-scale SSIMULACRA2 + Butteraugli) overlapped with CPU!
-    const bool gpu_dispatched = gpu_staged && vk->submit_staged_batch_async(count * n_enc, gpu_w, gpu_h);
-    if (gpu_staged && !gpu_dispatched) return std::unexpected("Vulkan GPU batch submission failed");
-
-    auto run_grain_slot = [&](int b) {
-      auto& ws = spatial_ws[static_cast<size_t>(b)];
-      for (size_t c_idx = 0; c_idx < crop_caches.size(); ++c_idx) {
-        auto& cc = crop_caches[c_idx];
-        metrics::precompute_grain_source(ws.src_rgb[c_idx], ws.grain_pre, ws.grain_sc);
-        std::swap(cc.batch_hf[static_cast<size_t>(b)], ws.grain_pre.hf_combined);
-        cc.batch_sigma[static_cast<size_t>(b)] = ws.grain_pre.source_grain_sigma;
-        cc.batch_regime[static_cast<size_t>(b)] = ws.grain_pre.regime;
-        for (size_t e = 0; e < runtimes.size(); ++e) {
-          if (runtimes[e].crop_cache_idx != c_idx) continue;
-          auto& rt = runtimes[e];
-          rt.temp[static_cast<size_t>(b)].gr = metrics::evaluate_grain_texture(
-              ws.grain_pre, ws.enc_rgb[e], nullptr, nullptr,
-              &rt.batch_hf[static_cast<size_t>(b)], ws.grain_sc);
+      for (int b = 0; b < count; ++b) {
+        ++regime_votes[static_cast<size_t>(gpu_regimes[static_cast<size_t>(b)])];
+        const int f = raw.frame_indices[static_cast<size_t>(b)];
+        for (int e = 0; e < n_enc; ++e) {
+          const auto& gr_res = gpu_results[static_cast<size_t>(e)][static_cast<size_t>(b)];
+          record_frame_sample(runtimes[static_cast<size_t>(e)], f, gr_res.cv, gr_res.s2, gr_res.gr, gr_res.bu);
         }
-        std::swap(cc.batch_non_edge[static_cast<size_t>(b)], ws.grain_pre.non_edge_mask);
-      }
-    };
-
-    auto run_cvvdp_task = [&](int b, int e, int ch, int wid) {
-      auto& rt = runtimes[static_cast<size_t>(e)];
-      const auto& cc = crop_caches[rt.crop_cache_idx];
-      std::array<const color::Image3F*, 4> s_lags = {
-          cc.dkl_at(total_prev, b, 0), cc.dkl_at(total_prev, b, 1),
-          cc.dkl_at(total_prev, b, 2), cc.dkl_at(total_prev, b, 3)};
-      std::array<const color::Image3F*, 4> e_lags = {
-          rt.dkl_at(total_prev, b, 0), rt.dkl_at(total_prev, b, 1),
-          rt.dkl_at(total_prev, b, 2), rt.dkl_at(total_prev, b, 3)};
-      rt.temp[static_cast<size_t>(b)].cv_ch[ch] = metrics::evaluate_cvvdp_channel(
-          s_lags, e_lags, ch, cvvdp_cfg, cvvdp_ws[static_cast<size_t>(wid)]);
-    };
-
-    auto run_temporal_grain = [&](int b, int e) {
-      if (stride != 1 || (total_prev + b) <= 0) return;
-      auto& rt = runtimes[static_cast<size_t>(e)];
-      const auto& cc = crop_caches[rt.crop_cache_idx];
-      const auto& prev_s = (b == 0) ? cc.carry_hf : cc.batch_hf[static_cast<size_t>(b - 1)];
-      const auto& prev_e = (b == 0) ? rt.carry_hf : rt.batch_hf[static_cast<size_t>(b - 1)];
-      auto& gr = rt.temp[static_cast<size_t>(b)].gr;
-      gr.temporal_refresh_ratio = metrics::compute_temporal_grain_refresh(
-          cc.batch_hf[static_cast<size_t>(b)], prev_s,
-          rt.batch_hf[static_cast<size_t>(b)], prev_e,
-          cc.batch_non_edge[static_cast<size_t>(b)], cc.batch_sigma[static_cast<size_t>(b)]);
-      metrics::recompute_grain_score(gr);
-    };
-
-    if (gpu_dispatched) {
-      // GPU runs 6-scale SSIMULACRA2 + Butteraugli in VRAM; CPU co-schedules Grain + 4-ch CVVDP across 32 threads!
-      const int n_cvvdp = count * n_enc * 4;
-      pool.parallel_for(count + n_cvvdp, [&](int task, int wid) {
-        if (task < count) {
-          run_grain_slot(task);
-        } else {
-          const int c_task = task - count;
-          const int ch = c_task & 3;
-          const int be = c_task >> 2;
-          run_cvvdp_task(be / n_enc, be % n_enc, ch, wid);
-        }
-      });
-      if (stride == 1) {
-        pool.parallel_for(count * n_enc, [&](int task, int) {
-          run_temporal_grain(task / n_enc, task % n_enc);
-        });
       }
     } else {
-      // CPU fallback path: SSIMULACRA2 + Butteraugli + Grain + CVVDP across all worker threads
+      const int n_crops = static_cast<int>(crop_caches.size());
+      const int stride_1a = n_crops + n_enc;
+
+      pool.parallel_for(count * stride_1a, [&](int task, int) {
+        const int b = task / stride_1a;
+        const int slot = task % stride_1a;
+        auto& ws = spatial_ws[static_cast<size_t>(b)];
+        if (slot < n_crops) {
+          const size_t c_idx = static_cast<size_t>(slot);
+          auto& cc = crop_caches[c_idx];
+          const auto& sf = raw.src_frames[static_cast<size_t>(b)];
+          const core::PlanarFrame* active_src = &sf;
+          core::PlanarFrame cropped;
+          if (cc.rect.x != 0 || cc.rect.y != 0 || cc.rect.width != sf.width() || cc.rect.height != sf.height()) {
+            auto view = sf.cropped_view(cc.rect);
+            if (!view.has_value()) throw std::runtime_error(view.error());
+            cropped = std::move(*view);
+            active_src = &cropped;
+          }
+          color::convert_to_linear_rgb(*active_src, source.metadata(), ws.src_rgb[c_idx]);
+          color::linear_rgb_to_dklnits(ws.src_rgb[c_idx], cvvdp_cfg.peak_nits, cvvdp_cfg.black_nits,
+                                       cvvdp_cfg.transfer, cc.batch_dkl[static_cast<size_t>(b)]);
+        } else {
+          const size_t e = static_cast<size_t>(slot - n_crops);
+          auto& rt = runtimes[e];
+          color::convert_to_linear_rgb(raw.enc_frames[e][static_cast<size_t>(b)], rt.source->metadata(),
+                                       ws.enc_rgb[e]);
+          color::linear_rgb_to_dklnits(ws.enc_rgb[e], cvvdp_cfg.peak_nits, cvvdp_cfg.black_nits,
+                                       cvvdp_cfg.transfer, rt.batch_dkl[static_cast<size_t>(b)]);
+        }
+      });
+
+      auto run_grain_slot = [&](int b) {
+        auto& ws = spatial_ws[static_cast<size_t>(b)];
+        for (size_t c_idx = 0; c_idx < crop_caches.size(); ++c_idx) {
+          auto& cc = crop_caches[c_idx];
+          metrics::precompute_grain_source(ws.src_rgb[c_idx], ws.grain_pre, ws.grain_sc);
+          std::swap(cc.batch_hf[static_cast<size_t>(b)], ws.grain_pre.hf_combined);
+          cc.batch_sigma[static_cast<size_t>(b)] = ws.grain_pre.source_grain_sigma;
+          cc.batch_regime[static_cast<size_t>(b)] = ws.grain_pre.regime;
+          for (size_t e = 0; e < runtimes.size(); ++e) {
+            if (runtimes[e].crop_cache_idx != c_idx) continue;
+            auto& rt = runtimes[e];
+            rt.temp[static_cast<size_t>(b)].gr = metrics::evaluate_grain_texture(
+                ws.grain_pre, ws.enc_rgb[e], nullptr, nullptr,
+                &rt.batch_hf[static_cast<size_t>(b)], ws.grain_sc);
+          }
+          std::swap(cc.batch_non_edge[static_cast<size_t>(b)], ws.grain_pre.non_edge_mask);
+        }
+      };
+
+      auto run_cvvdp_task = [&](int b, int e, int ch, int wid) {
+        auto& rt = runtimes[static_cast<size_t>(e)];
+        const auto& cc = crop_caches[rt.crop_cache_idx];
+        std::array<const color::Image3F*, 4> s_lags = {
+            cc.dkl_at(total_prev, b, 0), cc.dkl_at(total_prev, b, 1),
+            cc.dkl_at(total_prev, b, 2), cc.dkl_at(total_prev, b, 3)};
+        std::array<const color::Image3F*, 4> e_lags = {
+            rt.dkl_at(total_prev, b, 0), rt.dkl_at(total_prev, b, 1),
+            rt.dkl_at(total_prev, b, 2), rt.dkl_at(total_prev, b, 3)};
+        rt.temp[static_cast<size_t>(b)].cv_ch[ch] = metrics::evaluate_cvvdp_channel(
+            s_lags, e_lags, ch, cvvdp_cfg, cvvdp_ws[static_cast<size_t>(wid)]);
+      };
+
+      auto run_temporal_grain = [&](int b, int e) {
+        if (stride != 1 || (total_prev + b) <= 0) return;
+        auto& rt = runtimes[static_cast<size_t>(e)];
+        const auto& cc = crop_caches[rt.crop_cache_idx];
+        const auto& prev_s = (b == 0) ? cc.carry_hf : cc.batch_hf[static_cast<size_t>(b - 1)];
+        const auto& prev_e = (b == 0) ? rt.carry_hf : rt.batch_hf[static_cast<size_t>(b - 1)];
+        auto& gr = rt.temp[static_cast<size_t>(b)].gr;
+        gr.temporal_refresh_ratio = metrics::compute_temporal_grain_refresh(
+            cc.batch_hf[static_cast<size_t>(b)], prev_s,
+            rt.batch_hf[static_cast<size_t>(b)], prev_e,
+            cc.batch_non_edge[static_cast<size_t>(b)], cc.batch_sigma[static_cast<size_t>(b)]);
+        metrics::recompute_grain_score(gr);
+      };
+
+      // CPU AVX2 path: SSIMULACRA2 + Butteraugli + Grain + CVVDP across all worker threads
       pool.parallel_for(count * 2, [&](int task, int) {
         const int b = task >> 1;
         if ((task & 1) == 0) {
@@ -569,54 +591,21 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
         if (sub < 4) run_cvvdp_task(be / n_enc, be % n_enc, sub, wid);
         else run_temporal_grain(be / n_enc, be % n_enc);
       });
-    }
 
-    std::vector<compute::GpuFrameMetrics> gpu_res;
-    if (gpu_dispatched) gpu_res = vk->collect_batch_results();
-
-    // Deterministic ordered fusion & carry-over rotation
-    for (int b = 0; b < count; ++b) {
-      for (const auto& cc : crop_caches) ++regime_votes[static_cast<size_t>(cc.batch_regime[static_cast<size_t>(b)])];
-      const int f = raw.frame_indices[static_cast<size_t>(b)];
-      for (int e = 0; e < n_enc; ++e) {
-        auto& rt = runtimes[static_cast<size_t>(e)];
-        auto& tmp = rt.temp[static_cast<size_t>(b)];
-        auto cv = metrics::combine_cvvdp_channels(tmp.cv_ch[0], tmp.cv_ch[1], tmp.cv_ch[2], tmp.cv_ch[3]);
-        if (gpu_dispatched && static_cast<size_t>(b * n_enc + e) < gpu_res.size()) {
-          const auto& gr_gpu = gpu_res[static_cast<size_t>(b * n_enc + e)];
-          tmp.s2.score = gr_gpu.ssimu2_score;
-          tmp.s2.ssim_loss = gr_gpu.ssimu2_ssim_loss;
-          tmp.s2.ringing_artifact = gr_gpu.ssimu2_ringing;
-          tmp.s2.detail_smoothing_loss = gr_gpu.ssimu2_smoothing;
-          tmp.bu.norm3_distance = gr_gpu.butter_norm3;
-          tmp.bu.peak_local_distance = std::max(gr_gpu.butter_peak_local, gr_gpu.peak_tile_rms * 0.65);
+      for (int b = 0; b < count; ++b) {
+        for (const auto& cc : crop_caches) ++regime_votes[static_cast<size_t>(cc.batch_regime[static_cast<size_t>(b)])];
+        const int f = raw.frame_indices[static_cast<size_t>(b)];
+        for (int e = 0; e < n_enc; ++e) {
+          auto& rt = runtimes[static_cast<size_t>(e)];
+          auto& tmp = rt.temp[static_cast<size_t>(b)];
+          auto cv = metrics::combine_cvvdp_channels(tmp.cv_ch[0], tmp.cv_ch[1], tmp.cv_ch[2], tmp.cv_ch[3]);
+          record_frame_sample(rt, f, cv, tmp.s2, tmp.gr, tmp.bu);
         }
-        const double g_cv = map_cvvdp_grade(cv.jod);
-        const double g_s2 = map_ssimu2_grade(tmp.s2.score);
-        const double g_pk = map_peak_grade(tmp.bu.peak_local_distance);
-        const double g_gr = tmp.gr.grain_score;
-
-        double w_cv = 0.40, w_s2 = 0.35, w_gr = 0.10, w_pk = 0.15;
-        if (tmp.gr.regime == metrics::GrainRegime::Heavy35mmGrain ||
-            tmp.gr.regime == metrics::GrainRegime::MediumFilmGrain) {
-          w_cv = 0.33; w_s2 = 0.25; w_gr = 0.32; w_pk = 0.10;
-        } else if (tmp.gr.regime == metrics::GrainRegime::FineGrain) {
-          w_cv = 0.36; w_s2 = 0.30; w_gr = 0.22; w_pk = 0.12;
-        }
-        const bool zero_dist = (tmp.s2.score >= 99.9999 && cv.jod >= 9.9999 && tmp.bu.peak_local_distance < 1e-6);
-        const double comp = zero_dist
-                                ? 100.0
-                                : std::clamp(w_cv * g_cv + w_s2 * g_s2 + w_gr * g_gr + w_pk * g_pk -
-                                                 tmp.gr.oversharpen_penalty * 0.45, 0.0, 100.0);
-        rt.samples.push_back({f, comp, cv.jod, tmp.s2.score, tmp.gr.grain_score, tmp.gr.shadow_grain_retention,
-                              tmp.gr.p5_tile_retention, tmp.gr.temporal_refresh_ratio, tmp.gr.oversharpen_penalty,
-                              tmp.bu.norm3_distance, tmp.bu.peak_local_distance, cv.transient_flicker_dist,
-                              tmp.s2.ringing_artifact, zero_dist});
       }
-    }
 
-    for (auto& cc : crop_caches) cc.rotate_carry(total_prev, count);
-    for (auto& rt : runtimes) rt.rotate_carry(total_prev, count);
+      for (auto& cc : crop_caches) cc.rotate_carry(total_prev, count);
+      for (auto& rt : runtimes) rt.rotate_carry(total_prev, count);
+    }
     total_prev += count;
 
     if (opts.on_progress) {

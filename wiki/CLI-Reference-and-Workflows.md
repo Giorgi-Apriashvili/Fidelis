@@ -22,7 +22,7 @@ Grades one or more candidate encodes against a single reference source in one pa
 | :--- | :--- | :--- |
 | `--json <file>` | off | Write full structured metrics, warnings, and up to 5 worst scene windows per encode to `<file>`. |
 | `--log [file]` | off | Write the human-readable report to `<source_dir>/<sourcename>_fidelis_check.log` (or `<file>`, or `<dir>/<sourcename>_fidelis_check.log` if a directory is given). Appends with a blank separator line if the file already exists. |
-| `--backend <auto\|vulkan\|cpu>` | `auto` | Select Vulkan 1.3 GPU compute + CPU AVX2, require Vulkan, or force pure CPU AVX2. On Windows systems without `vulkan-1.dll`, `auto` falls back cleanly to CPU AVX2. |
+| `--backend <auto\|vulkan\|cpu>` | `auto` | Select full Vulkan 1.3 GPU compute (planar color conversion, `CVVDP`, `SSIMULACRA2`, `GrainTexture`, and `Butteraugli` in `DEVICE_LOCAL` VRAM) + CPU decode/reduction, require Vulkan, or force pure CPU AVX2. On Windows systems without `vulkan-1.dll`, `auto` falls back cleanly to CPU AVX2. |
 | `--decoder <auto\|avs\|ffmpeg\|y4m>` | `auto` | Container decoding preference. `.avs` always uses native AviSynth+ C-API; `.y4m` uses the built-in Y4M reader; containers try AviSynth+ (`BestSource` with `cachemode=0`, `L-SMASH`, `FFMS2`) then fall back to `FFmpeg Stream`. |
 | `--start <frame>` | `0` | Zero-based starting source frame index. |
 | `--frames <count>` | all | Maximum number of sampled frames to evaluate (`0` = all remaining frames). |
