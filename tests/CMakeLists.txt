@@ -26,6 +26,10 @@ add_executable(test_cvvdp_butteraugli test_cvvdp_and_butteraugli.cpp)
 target_link_libraries(test_cvvdp_butteraugli PRIVATE fidelis-metrics)
 add_test(NAME test_cvvdp_butteraugli COMMAND test_cvvdp_butteraugli)
 
+add_executable(test_banding test_banding.cpp)
+target_link_libraries(test_banding PRIVATE fidelis-metrics)
+add_test(NAME test_banding COMMAND test_banding)
+
 add_executable(test_vulkan_compute test_vulkan_compute.cpp)
 target_link_libraries(test_vulkan_compute PRIVATE fidelis-compute fidelis-metrics)
 add_test(NAME test_vulkan_compute COMMAND test_vulkan_compute)
@@ -39,6 +43,12 @@ target_link_libraries(test_cli_e2e PRIVATE fidelis-core)
 target_compile_definitions(test_cli_e2e PRIVATE FIDELIS_CLI_PATH="$<TARGET_FILE:fidelis>")
 add_dependencies(test_cli_e2e fidelis)
 add_test(NAME test_cli_e2e COMMAND test_cli_e2e)
+
+add_executable(test_cli_band_e2e test_cli_band_e2e.cpp)
+target_link_libraries(test_cli_band_e2e PRIVATE fidelis-core)
+target_compile_definitions(test_cli_band_e2e PRIVATE FIDELIS_CLI_PATH="$<TARGET_FILE:fidelis>")
+add_dependencies(test_cli_band_e2e fidelis)
+add_test(NAME test_cli_band_e2e COMMAND test_cli_band_e2e)
 
 add_executable(test_update test_update.cpp)
 target_link_libraries(test_update PRIVATE fidelis-core)
