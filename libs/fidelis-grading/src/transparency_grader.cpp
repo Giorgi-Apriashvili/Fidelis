@@ -95,18 +95,26 @@ struct FrameSample {
   double b_peak = 0.0;
   double flicker_d = 0.0;
   double ring_d = 0.0;
+  metrics::BandingFrameResult band;
   bool zero_dist = false;
 };
 
 std::string diagnose_window(const std::vector<FrameSample>& fs, size_t lo, size_t hi, double win_score) {
-  double sh = 0, bald = 0, tr = 0, fl = 0, rg = 0, pk = 0, ov = 0;
+  double sh = 0, bald = 0, tr = 0, fl = 0, rg = 0, pk = 0, ov = 0, bi = 0, bch = 0, bsh = 0;
   const double inv = 1.0 / static_cast<double>(hi - lo);
   for (size_t i = lo; i < hi; ++i) {
     sh += fs[i].shadow_ret; bald += fs[i].bald_p5; tr += fs[i].temp_ref;
     fl += fs[i].flicker_d; rg += fs[i].ring_d; pk += fs[i].b_peak; ov += fs[i].oversharp;
+    bi += fs[i].band.introduced_jnd; bch += fs[i].band.chroma_jnd; bsh += fs[i].band.shadow_jnd;
   }
   sh *= inv; bald *= inv; tr *= inv; fl *= inv; rg *= inv; pk *= inv; ov *= inv;
+  bi *= inv; bch *= inv; bsh *= inv;
   if (ov > 4.0) return "Artificial oversharpening / HF boost";
+  if (bi > 1.8) {
+    if (bch > 0.70 && bch > 0.65 * bsh) return "Encoder-introduced chroma banding";
+    if (bsh >= 0.75) return "Encoder-introduced shadow banding";
+    return "Encoder-introduced gradient banding";
+  }
   if (tr < 0.65) return "Sticky / frozen temporal grain";
   if (sh < 0.78) return "Shadow grain stripping";
   if (bald < 0.78) return "Localized bald patch / smearing";
@@ -114,6 +122,7 @@ std::string diagnose_window(const std::vector<FrameSample>& fs, size_t lo, size_
   if (pk > 2.2) return "Localized peak defect";
   if (rg > 0.12) return "Ringing / blockiness artifact";
   if (win_score >= 97.0) return "Negligible master-level variance";
+  if (bi > 0.85) return "Mild encoder-introduced banding";
   if (ov > 1.2) return "Mild HF sharpening / grain boost";
   if (tr < 0.86) return "Mild temporal grain damping";
   if (sh < 0.93) return "Mild dark-shadow grain softening";
@@ -132,6 +141,7 @@ struct SpatialWorkspace {
   metrics::ButteraugliScratch butter_sc;
   metrics::SourceGrainPrecompute grain_pre;
   metrics::GrainScratch grain_sc;
+  metrics::BandingScratch band_sc;
 };
 
 struct CropBatchRing {
@@ -143,6 +153,8 @@ struct CropBatchRing {
   std::vector<std::vector<uint8_t>> batch_non_edge;
   std::vector<double> batch_sigma;
   std::vector<metrics::GrainRegime> batch_regime;
+  std::vector<std::vector<metrics::BandingTileStats>> batch_band_tiles;
+  std::vector<int> batch_band_tx, batch_band_ty;
 
   void init(int bsize) {
     batch_dkl.resize(static_cast<size_t>(bsize));
@@ -150,6 +162,9 @@ struct CropBatchRing {
     batch_non_edge.resize(static_cast<size_t>(bsize));
     batch_sigma.assign(static_cast<size_t>(bsize), 0.0);
     batch_regime.assign(static_cast<size_t>(bsize), metrics::GrainRegime::CleanDigital);
+    batch_band_tiles.resize(static_cast<size_t>(bsize));
+    batch_band_tx.assign(static_cast<size_t>(bsize), 0);
+    batch_band_ty.assign(static_cast<size_t>(bsize), 0);
   }
 
   const color::Image3F* dkl_at(int total_prev, int b, int lag) const noexcept {
@@ -185,6 +200,9 @@ struct BatchSlotTemp {
   metrics::Ssimulacra2Result s2;
   metrics::GrainFrameResult gr;
   metrics::ButteraugliResult bu;
+  metrics::BandingFrameResult band;
+  std::vector<metrics::BandingTileStats> band_tiles;
+  int band_tx = 0, band_ty = 0;
   double cv_ch[4] = {0.0, 0.0, 0.0, 0.0};
 };
 
@@ -199,6 +217,8 @@ struct EncodeRuntime {
   std::vector<metrics::PlaneF> batch_hf;
   std::vector<BatchSlotTemp> temp;
   std::vector<FrameSample> samples;
+  metrics::BandingTemporalState band_src_temp;
+  metrics::BandingTemporalState band_enc_temp;
 
   void init(int bsize) {
     batch_dkl.resize(static_cast<size_t>(bsize));
@@ -410,6 +430,11 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
   cvvdp_cfg.fps = source.metadata().fps();
   cvvdp_cfg.transfer = source.metadata().transfer;
 
+  metrics::BandingConfig band_cfg;
+  band_cfg.peak_nits = opts.sdr_white_nits;
+  band_cfg.fps = source.metadata().fps();
+  band_cfg.transfer = source.metadata().transfer;
+
   std::array<int, 4> regime_votes{0, 0, 0, 0};
   const auto t0 = std::chrono::steady_clock::now();
   const bool parallel_io = (pool.num_threads() > 1);
@@ -417,7 +442,8 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
   auto record_frame_sample = [&](EncodeRuntime& rt, int f, const metrics::CvvdpFrameResult& cv,
                                  const metrics::Ssimulacra2Result& s2,
                                  const metrics::GrainFrameResult& gr,
-                                 const metrics::ButteraugliResult& bu) {
+                                 const metrics::ButteraugliResult& bu,
+                                 const metrics::BandingFrameResult& band) {
     const double g_cv = map_cvvdp_grade(cv.jod);
     const double g_s2 = map_ssimu2_grade(s2.score);
     const double g_pk = map_peak_grade(bu.peak_local_distance);
@@ -431,14 +457,19 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
       w_cv = 0.36; w_s2 = 0.30; w_gr = 0.22; w_pk = 0.12;
     }
     const bool zero_dist = (s2.score >= 99.9999 && cv.jod >= 9.9999 && bu.peak_local_distance < 1e-6);
+    const double band_pen =
+        (!zero_dist && band.introduced_jnd > 0.45)
+            ? std::min(22.0, 2.6 * std::pow(band.introduced_jnd - 0.45, 1.15))
+            : 0.0;
     const double comp = zero_dist
                             ? 100.0
                             : std::clamp(w_cv * g_cv + w_s2 * g_s2 + w_gr * g_gr + w_pk * g_pk -
-                                             gr.oversharpen_penalty * 0.45, 0.0, 100.0);
+                                             gr.oversharpen_penalty * 0.45 - band_pen,
+                                         0.0, 100.0);
     rt.samples.push_back({f, comp, cv.jod, s2.score, gr.grain_score, gr.shadow_grain_retention,
                           gr.p5_tile_retention, gr.temporal_refresh_ratio, gr.oversharpen_penalty,
                           bu.norm3_distance, bu.peak_local_distance, cv.transient_flicker_dist,
-                          s2.ringing_artifact, zero_dist});
+                          s2.ringing_artifact, band, zero_dist});
   };
 
   std::vector<metrics::GrainRegime> gpu_regimes;
@@ -483,7 +514,7 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
         const int f = raw.frame_indices[static_cast<size_t>(b)];
         for (int e = 0; e < n_enc; ++e) {
           const auto& gr_res = gpu_results[static_cast<size_t>(e)][static_cast<size_t>(b)];
-          record_frame_sample(runtimes[static_cast<size_t>(e)], f, gr_res.cv, gr_res.s2, gr_res.gr, gr_res.bu);
+          record_frame_sample(runtimes[static_cast<size_t>(e)], f, gr_res.cv, gr_res.s2, gr_res.gr, gr_res.bu, gr_res.band);
         }
       }
     } else {
@@ -524,6 +555,10 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
         for (size_t c_idx = 0; c_idx < crop_caches.size(); ++c_idx) {
           auto& cc = crop_caches[c_idx];
           metrics::precompute_grain_source(ws.src_rgb[c_idx], ws.grain_pre, ws.grain_sc);
+          metrics::compute_banding_tiles_cpu(ws.src_rgb[c_idx], band_cfg, ws.band_sc,
+                                             cc.batch_band_tiles[static_cast<size_t>(b)],
+                                             cc.batch_band_tx[static_cast<size_t>(b)],
+                                             cc.batch_band_ty[static_cast<size_t>(b)]);
           std::swap(cc.batch_hf[static_cast<size_t>(b)], ws.grain_pre.hf_combined);
           cc.batch_sigma[static_cast<size_t>(b)] = ws.grain_pre.source_grain_sigma;
           cc.batch_regime[static_cast<size_t>(b)] = ws.grain_pre.regime;
@@ -533,6 +568,10 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
             rt.temp[static_cast<size_t>(b)].gr = metrics::evaluate_grain_texture(
                 ws.grain_pre, ws.enc_rgb[e], nullptr, nullptr,
                 &rt.batch_hf[static_cast<size_t>(b)], ws.grain_sc);
+            metrics::compute_banding_tiles_cpu(ws.enc_rgb[e], band_cfg, ws.band_sc,
+                                               rt.temp[static_cast<size_t>(b)].band_tiles,
+                                               rt.temp[static_cast<size_t>(b)].band_tx,
+                                               rt.temp[static_cast<size_t>(b)].band_ty);
           }
           std::swap(cc.batch_non_edge[static_cast<size_t>(b)], ws.grain_pre.non_edge_mask);
         }
@@ -598,8 +637,18 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
         for (int e = 0; e < n_enc; ++e) {
           auto& rt = runtimes[static_cast<size_t>(e)];
           auto& tmp = rt.temp[static_cast<size_t>(b)];
+          const auto& cc = crop_caches[rt.crop_cache_idx];
+          const auto& stiles = cc.batch_band_tiles[static_cast<size_t>(b)];
+          const metrics::BandingTileStats* ref_ptr =
+              (cc.batch_band_tx[static_cast<size_t>(b)] == tmp.band_tx &&
+               cc.batch_band_ty[static_cast<size_t>(b)] == tmp.band_ty)
+                  ? stiles.data()
+                  : nullptr;
+          tmp.band = metrics::reduce_banding_tiles(
+              tmp.band_tiles.data(), ref_ptr, tmp.band_tx, tmp.band_ty, stride,
+              &rt.band_enc_temp, ref_ptr ? &rt.band_src_temp : nullptr);
           auto cv = metrics::combine_cvvdp_channels(tmp.cv_ch[0], tmp.cv_ch[1], tmp.cv_ch[2], tmp.cv_ch[3]);
-          record_frame_sample(rt, f, cv, tmp.s2, tmp.gr, tmp.bu);
+          record_frame_sample(rt, f, cv, tmp.s2, tmp.gr, tmp.bu, tmp.band);
         }
       }
 
@@ -637,16 +686,23 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
     const size_t n = rt.samples.size();
     if (n == 0) continue;
 
-    std::vector<double> v_jod, v_s2, v_pk;
-    v_jod.reserve(n); v_s2.reserve(n); v_pk.reserve(n);
+    std::vector<double> v_jod, v_s2, v_pk, v_bintro;
+    std::vector<int> f_idxs;
+    std::vector<metrics::BandingFrameResult> f_bands;
+    v_jod.reserve(n); v_s2.reserve(n); v_pk.reserve(n); v_bintro.reserve(n);
+    f_idxs.reserve(n); f_bands.reserve(n);
     bool all_zero = true;
     double sum_jod = 0, sum_s2 = 0, sum_gr = 0, sum_sh = 0, sum_bp = 0, sum_tr = 0, sum_ov = 0, sum_b3 = 0;
+    double sum_braw = 0, sum_bintro = 0;
     for (const auto& s : rt.samples) {
       all_zero &= s.zero_dist;
       v_jod.push_back(s.cvvdp_jod); v_s2.push_back(s.ssimu2); v_pk.push_back(s.b_peak);
+      v_bintro.push_back(s.band.introduced_jnd);
+      f_idxs.push_back(s.frame_idx); f_bands.push_back(s.band);
       sum_jod += s.cvvdp_jod; sum_s2 += s.ssimu2; sum_gr += s.grain;
       sum_sh += s.shadow_ret; sum_bp += s.bald_p5; sum_tr += s.temp_ref;
       sum_ov += s.oversharp; sum_b3 += s.b_norm3;
+      sum_braw += s.band.severity_jnd; sum_bintro += s.band.introduced_jnd;
     }
     const double inv_n = 1.0 / static_cast<double>(n);
     rep.cvvdp_jod_mean = sum_jod * inv_n; rep.cvvdp_jod_p5 = percentile(v_jod, 0.05);
@@ -656,6 +712,10 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
     rep.bald_patch_p5 = sum_bp * inv_n; rep.temporal_grain_refresh = sum_tr * inv_n;
     rep.oversharpen_penalty = sum_ov * inv_n; rep.butteraugli_3norm = sum_b3 * inv_n;
     rep.butteraugli_peak_p99 = percentile(v_pk, 0.99);
+    rep.banding_raw_jnd = sum_braw * inv_n;
+    rep.banding_intro_jnd = 0.50 * (sum_bintro * inv_n) + 0.50 * percentile(v_bintro, 0.95);
+    rep.banding_score = metrics::map_banding_score(rep.banding_intro_jnd);
+    rep.banded_ranges = metrics::segment_banded_ranges(f_idxs, f_bands, fps, 1.0, true);
 
     std::vector<double> win_scores;
     std::vector<WorstSceneWindow> all_wins;

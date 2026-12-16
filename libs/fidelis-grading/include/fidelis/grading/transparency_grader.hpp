@@ -2,6 +2,7 @@
 
 #include "fidelis/core/types.hpp"
 #include "fidelis/io/video_source.hpp"
+#include "fidelis/metrics/banding.hpp"
 #include "fidelis/metrics/grain_texture.hpp"
 
 #include <expected>
@@ -67,7 +68,12 @@ struct EncodeReport {
   double butteraugli_3norm = 0.0;
   double butteraugli_peak_p99 = 0.0;
 
+  double banding_score = 100.0;
+  double banding_intro_jnd = 0.0;
+  double banding_raw_jnd = 0.0;
+
   metrics::GrainRegime detected_regime = metrics::GrainRegime::CleanDigital;
+  std::vector<metrics::BandedRange> banded_ranges;
   std::vector<WorstSceneWindow> worst_windows;
   std::vector<std::string> warnings;
 };
