@@ -73,6 +73,17 @@ inline std::string serialize_session_json(const std::string& source_path,
                      r.temporal_grain_refresh, r.oversharpen_penalty);
     o << std::format("      \"butteraugli_3norm\": {:.4f}, \"butteraugli_peak_p99\": {:.4f},\n",
                      r.butteraugli_3norm, r.butteraugli_peak_p99);
+    o << std::format("      \"banding_score\": {:.2f}, \"banding_introduced_jnd\": {:.4f}, \"banding_raw_jnd\": {:.4f},\n",
+                     r.banding_score, r.banding_intro_jnd, r.banding_raw_jnd);
+    o << "      \"introduced_banded_ranges\": [";
+    for (size_t k = 0; k < r.banded_ranges.size(); ++k) {
+      const auto& rg = r.banded_ranges[k];
+      if (k) o << ", ";
+      o << std::format("{{\"start_frame\": {}, \"end_frame\": {}, \"mean_introduced_jnd\": {:.4f}, \"peak_severity_jnd\": {:.4f}, \"diagnosis\": \"{}\"}}",
+                       rg.start_frame, rg.end_frame, rg.mean_introduced_jnd, rg.peak_severity_jnd,
+                       json_escape(rg.diagnosis));
+    }
+    o << "],\n";
     o << "      \"warnings\": [";
     for (size_t w = 0; w < r.warnings.size(); ++w) {
       if (w) o << ", ";

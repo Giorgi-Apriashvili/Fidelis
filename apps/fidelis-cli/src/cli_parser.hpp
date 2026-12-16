@@ -14,16 +14,20 @@
 
 namespace fidelis::cli {
 
-enum class Command { Help, Version, Check, Info, Update };
+enum class Command { Help, Version, Check, Band, Info, Update };
 
 struct ParsedArgs {
   Command cmd = Command::Help;
   bool update_check_only = false;
   std::filesystem::path source;
+  std::optional<std::filesystem::path> ref_source;
   std::vector<std::filesystem::path> encodes;
   std::optional<std::filesystem::path> json_out;
   bool write_log = false;
   std::optional<std::filesystem::path> log_out;
+  std::optional<std::filesystem::path> ranges_out;
+  std::optional<std::filesystem::path> trace_out;
+  double band_threshold_jnd = 1.0;
   bool no_progress = false;
   grading::GradeOptions opts;
 };
@@ -37,7 +41,12 @@ inline bool is_video_or_script_path(std::string_view sv) {
 }
 
 inline std::filesystem::path resolve_log_path(const ParsedArgs& args) {
-  const std::string default_name = args.source.stem().string() + "_fidelis_check.log";
+  const bool is_band = (args.cmd == Command::Band);
+  const std::filesystem::path anchor =
+      is_band ? (args.ref_source.has_value() ? *args.ref_source
+                                             : (!args.encodes.empty() ? args.encodes[0] : args.source))
+              : args.source;
+  const std::string default_name = anchor.stem().string() + (is_band ? "_fidelis_band.log" : "_fidelis_check.log");
   if (args.log_out.has_value()) {
     const auto& p = *args.log_out;
     std::error_code ec;
@@ -46,7 +55,7 @@ inline std::filesystem::path resolve_log_path(const ParsedArgs& args) {
     }
     return p;
   }
-  const auto dir = args.source.parent_path();
+  const auto dir = anchor.parent_path();
   return dir.empty() ? std::filesystem::path(default_name) : (dir / default_name);
 }
 
@@ -74,6 +83,7 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
 
   int i = 2;
   if (first == "check") out.cmd = Command::Check;
+  else if (first == "band" || first == "banding") out.cmd = Command::Band;
   else if (first == "info") out.cmd = Command::Info;
   else if (first == "update") {
     out.cmd = Command::Update;
@@ -142,6 +152,20 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
     } else if (a == "--nits") {
       auto v = need_val(a); if (!v) return std::unexpected(v.error());
       out.opts.sdr_white_nits = std::stof(std::string(*v));
+    } else if (a == "--ref") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      out.ref_source = std::filesystem::path(*v);
+    } else if (a == "--threshold") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      const double thr = std::stod(std::string(*v));
+      if (thr <= 0.0) return std::unexpected("Invalid --threshold value; expected positive JND float");
+      out.band_threshold_jnd = thr;
+    } else if (a == "--ranges") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      out.ranges_out = std::filesystem::path(*v);
+    } else if (a == "--trace") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      out.trace_out = std::filesystem::path(*v);
     } else if (a == "--no-progress") {
       out.no_progress = true;
     } else if (a.starts_with("--")) {
@@ -158,6 +182,9 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
     if (pos.size() < 2) return std::unexpected("Usage: fidelis check <source> <enc1> [enc2 ...]");
     out.source = pos[0];
     for (size_t k = 1; k < pos.size(); ++k) out.encodes.emplace_back(pos[k]);
+  } else if (out.cmd == Command::Band) {
+    if (pos.empty()) return std::unexpected("Usage: fidelis band <input1> [input2 ...] [--ref <source>]");
+    for (const auto& p : pos) out.encodes.emplace_back(p);
   }
   return out;
 }
