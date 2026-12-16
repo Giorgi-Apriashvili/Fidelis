@@ -38,7 +38,9 @@ FIDELIS_TEST(vulkan_rtx4090_xyb_and_tile_reduction_cpu_parity) {
     std::cout << "  [SKIP] No Vulkan physical GPU available\n";
     return;
   }
-  std::cout << "  Vulkan GPU active: " << vk->device_name() << "\n";
+  std::cout << "  Vulkan GPU active: " << vk->device_name()
+            << (vk->uses_dedicated_async_queue() ? " [dedicated async compute]\n"
+                                                 : " [shared compute]\n");
 
   auto src = make_rgb(160, 120, 0.0f);
   auto enc = make_rgb(160, 120, 0.04f);
@@ -132,4 +134,42 @@ FIDELIS_TEST(vulkan_batched_async_device_local_8_frames) {
   REQUIRE_NEAR(staged[0].butter_norm3, 0.0, 1e-5);
   REQUIRE_NEAR(staged[1].butter_norm3, res[5].butter_norm3, 1e-5);
   REQUIRE_NEAR(staged[1].butter_peak_local, res[5].butter_peak_local, 1e-5);
+}
+
+FIDELIS_TEST(vulkan_sliced_batch_16_frames_cpu_parity) {
+  auto vk = VulkanComputeEngine::try_create();
+  if (!vk || !vk->is_available()) {
+    if (const char* req = std::getenv("FIDELIS_REQUIRE_VULKAN"); req && req[0] != '\0') {
+      REQUIRE(vk != nullptr && vk->is_available());
+    }
+    std::cout << "  [SKIP] No Vulkan physical GPU available\n";
+    return;
+  }
+  auto src = make_rgb(160, 120, 0.0f);
+  std::vector<Image3F> encs;
+  encs.reserve(16);
+  for (int i = 0; i < 16; ++i) encs.push_back(make_rgb(160, 120, 0.005f * i));
+
+  REQUIRE(vk->begin_batch_staging(16, 160, 120));
+  for (int i = 0; i < 16; ++i) {
+    VulkanComputeEngine::pack_linear_rgb(src, vk->batch_src_staging_ptr(i));
+    VulkanComputeEngine::pack_linear_rgb(encs[static_cast<size_t>(i)], vk->batch_enc_staging_ptr(i));
+  }
+  REQUIRE(vk->submit_staged_batch_async(16, 160, 120));
+  auto res = vk->collect_batch_results();
+  REQUIRE(res.size() == 16);
+
+  auto cpu_pyr = fidelis::metrics::precompute_ssimulacra2_source(src);
+  REQUIRE_NEAR(res[0].xyb_l1_mean, 0.0, 1e-5);
+  REQUIRE_NEAR(res[0].peak_tile_rms, 0.0, 1e-5);
+  REQUIRE_NEAR(res[0].butter_norm3, 0.0, 1e-5);
+  REQUIRE_NEAR(res[0].butter_peak_local, 0.0, 1e-5);
+  REQUIRE_NEAR(res[0].ssimu2_score, 100.0, 1e-6);
+  for (size_t i = 1; i < 16; ++i) {
+    REQUIRE(res[i].xyb_l1_mean > res[i - 1].xyb_l1_mean);
+    REQUIRE(res[i].butter_norm3 > res[i - 1].butter_norm3);
+    REQUIRE(res[i].butter_peak_local > res[i - 1].butter_peak_local);
+    auto cpu_s2 = fidelis::metrics::evaluate_ssimulacra2(cpu_pyr, encs[i]);
+    REQUIRE_NEAR(res[i].ssimu2_score, cpu_s2.score, 0.25);
+  }
 }

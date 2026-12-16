@@ -33,6 +33,7 @@ class VulkanComputeEngine {
 
   [[nodiscard]] bool is_available() const noexcept;
   [[nodiscard]] std::string device_name() const;
+  [[nodiscard]] bool uses_dedicated_async_queue() const noexcept;
 
   [[nodiscard]] bool linear_rgb_to_xyb_gpu(const color::Image3F& rgb, color::Image3F& out_xyb);
   [[nodiscard]] bool upload_source_linear_rgb(const color::Image3F& src_rgb);
