@@ -11,7 +11,6 @@
 #endif
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -82,6 +81,11 @@ bool create_buffer(VkPhysicalDevice phys, VkDevice dev, VkDeviceSize bytes,
   uint32_t mt = UINT32_MAX;
   if (device_local) {
     mt = find_mem_type(phys, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  } else {
+    mt = find_mem_type(phys, mr.memoryTypeBits,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
   }
   if (mt == UINT32_MAX) {
     mt = find_mem_type(phys, mr.memoryTypeBits,
@@ -171,9 +175,6 @@ void VulkanComputeEngine::pack_linear_rgb(const color::Image3F& img, float* dst)
 }
 
 struct VulkanComputeEngine::Impl {
-  static constexpr int kMaxCmdSlices = 8;
-  static constexpr int kPairsPerSlice = 4;
-
   VkInstance instance = VK_NULL_HANDLE;
   VkPhysicalDevice phys = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
@@ -184,7 +185,7 @@ struct VulkanComputeEngine::Impl {
   std::string dev_name;
 
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
-  std::array<VkCommandBuffer, kMaxCmdSlices> cmds{};
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
   VkFence fence = VK_NULL_HANDLE;
 
   VkDescriptorSetLayout dsl_xyb = VK_NULL_HANDLE;
@@ -348,7 +349,7 @@ struct VulkanComputeEngine::Impl {
     vkResetFences(device, 1, &fence);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmds[0];
+    si.pCommandBuffers = &cmd;
     if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
     if (!wait_now) return true;
     return vkWaitForFences(device, 1, &fence, VK_TRUE, 5'000'000'000ULL) == VK_SUCCESS;
@@ -405,42 +406,12 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
   }
   if (!im->phys) return nullptr;
 
-  float prio = 0.5f;
+  float prio = 1.0f;
   VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
   qci.queueFamilyIndex = im->q_family; qci.queueCount = 1; qci.pQueuePriorities = &prio;
-
-  uint32_t nexts = 0;
-  vkEnumerateDeviceExtensionProperties(im->phys, nullptr, &nexts, nullptr);
-  std::vector<VkExtensionProperties> exts(nexts);
-  if (nexts > 0) vkEnumerateDeviceExtensionProperties(im->phys, nullptr, &nexts, exts.data());
-  bool has_global_prio = false;
-  for (const auto& ext : exts) {
-    if (std::strcmp(ext.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) == 0) {
-      has_global_prio = true;
-      break;
-    }
-  }
-
-  VkResult dev_res = VK_ERROR_INITIALIZATION_FAILED;
-  if (has_global_prio) {
-    VkDeviceQueueGlobalPriorityCreateInfoKHR gpci{
-        VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
-    gpci.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
-    qci.pNext = &gpci;
-    const char* ext_name = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
-    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &ext_name;
-    dev_res = vkCreateDevice(im->phys, &dci, nullptr, &im->device);
-  }
-  if (dev_res != VK_SUCCESS) {
-    im->device = VK_NULL_HANDLE;
-    qci.pNext = nullptr;
-    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-    dev_res = vkCreateDevice(im->phys, &dci, nullptr, &im->device);
-  }
-  if (dev_res != VK_SUCCESS) return nullptr;
+  VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+  if (vkCreateDevice(im->phys, &dci, nullptr, &im->device) != VK_SUCCESS) return nullptr;
   vkGetDeviceQueue(im->device, im->q_family, 0, &im->queue);
 
   VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -448,10 +419,8 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
   cpci.queueFamilyIndex = im->q_family;
   if (vkCreateCommandPool(im->device, &cpci, nullptr, &im->cmd_pool) != VK_SUCCESS) return nullptr;
   VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-  cbai.commandPool = im->cmd_pool;
-  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  cbai.commandBufferCount = static_cast<uint32_t>(Impl::kMaxCmdSlices);
-  if (vkAllocateCommandBuffers(im->device, &cbai, im->cmds.data()) != VK_SUCCESS) return nullptr;
+  cbai.commandPool = im->cmd_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
+  if (vkAllocateCommandBuffers(im->device, &cbai, &im->cmd) != VK_SUCCESS) return nullptr;
   VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   if (vkCreateFence(im->device, &fci, nullptr, &im->fence) != VK_SUCCESS) return nullptr;
 
@@ -520,7 +489,7 @@ bool VulkanComputeEngine::upload_source_linear_rgb(const color::Image3F& src_rgb
   const uint32_t count = static_cast<uint32_t>(src_rgb.width() * src_rgb.height());
   const uint32_t offs[2] = {0, 0};
 
-  VkCommandBuffer cmd = impl_->cmds[0];
+  VkCommandBuffer cmd = impl_->cmd;
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(cmd, &bi);
@@ -540,7 +509,7 @@ bool VulkanComputeEngine::upload_source_linear_rgb(const color::Image3F& src_rgb
 
 bool VulkanComputeEngine::linear_rgb_to_xyb_gpu(const color::Image3F& rgb, color::Image3F& out_xyb) {
   if (!upload_source_linear_rgb(rgb)) return false;
-  VkCommandBuffer cmd = impl_->cmds[0];
+  VkCommandBuffer cmd = impl_->cmd;
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(cmd, &bi);
@@ -570,7 +539,7 @@ std::optional<GpuFrameMetrics> VulkanComputeEngine::evaluate_encode_against_resi
   const uint32_t tile_pc[3] = {static_cast<uint32_t>(enc_rgb.width()), static_cast<uint32_t>(enc_rgb.height()), tx};
   const uint32_t offs2[2] = {0, 0}, offs3[3] = {0, 0, 0};
 
-  VkCommandBuffer cmd = impl_->cmds[0];
+  VkCommandBuffer cmd = impl_->cmd;
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(cmd, &bi);
@@ -624,154 +593,125 @@ bool VulkanComputeEngine::submit_staged_batch_async(int num_pairs, int width, in
   const uint32_t tx = static_cast<uint32_t>((width + 15) / 16);
   const uint32_t ty = static_cast<uint32_t>((height + 15) / 16);
   const uint32_t tile_pc[3] = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), tx};
-  const int pairs_per_slice = std::max(
-      Impl::kPairsPerSlice, (num_pairs + Impl::kMaxCmdSlices - 1) / Impl::kMaxCmdSlices);
-  const int num_slices = (num_pairs + pairs_per_slice - 1) / pairs_per_slice;
-  const VkDeviceSize s2_pair_bytes =
-      static_cast<VkDeviceSize>(impl_->s2_tiles_per_pair) * sizeof(S2TileHost);
+  const VkDeviceSize copy_img = impl_->img_stride * num_pairs;
+  const VkDeviceSize copy_tile = impl_->tile_stride * num_pairs;
 
+  VkCommandBuffer cmd = impl_->cmd;
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
-  VkMemoryBarrier b2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
-  VkMemoryBarrier b_rw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-  VkMemoryBarrier b3{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+  if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
+  VkBufferCopy cp_img{0, 0, copy_img};
+  vkCmdCopyBuffer(cmd, impl_->stg_src_rgb.buf, impl_->dev_src_rgb.buf, 1, &cp_img);
+  vkCmdCopyBuffer(cmd, impl_->stg_enc_rgb.buf, impl_->dev_enc_rgb.buf, 1, &cp_img);
+  VkMemoryBarrier b1{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b1, 0, nullptr, 0, nullptr);
 
-  for (int sl = 0; sl < num_slices; ++sl) {
-    const int p_beg = sl * pairs_per_slice;
-    const int p_end = std::min(num_pairs, p_beg + pairs_per_slice);
-    const int slice_pairs = p_end - p_beg;
-    VkCommandBuffer cmd = impl_->cmds[static_cast<size_t>(sl)];
-    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_xyb);
+  vkCmdPushConstants(cmd, impl_->pl_xyb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &count);
+  for (int p = 0; p < num_pairs; ++p) {
+    const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
+    const uint32_t o2[2] = {ioff, ioff};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_src, 2, o2);
+    vkCmdDispatch(cmd, (count + 255) / 256, 1, 1);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_enc, 2, o2);
+    vkCmdDispatch(cmd, (count + 255) / 256, 1, 1);
+  }
+  VkMemoryBarrier b2{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
 
-    const VkDeviceSize img_off = impl_->img_stride * p_beg;
-    VkBufferCopy cp_img{img_off, img_off, impl_->img_stride * slice_pairs};
-    vkCmdCopyBuffer(cmd, impl_->stg_src_rgb.buf, impl_->dev_src_rgb.buf, 1, &cp_img);
-    vkCmdCopyBuffer(cmd, impl_->stg_enc_rgb.buf, impl_->dev_enc_rgb.buf, 1, &cp_img);
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 1, &b1, 0, nullptr, 0, nullptr);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_tile);
+  vkCmdPushConstants(cmd, impl_->pl_tile, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, tile_pc);
+  for (int p = 0; p < num_pairs; ++p) {
+    const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
+    const uint32_t toff = static_cast<uint32_t>(p * impl_->tile_stride);
+    const uint32_t o3[3] = {ioff, ioff, toff};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_tile, 0, 1, &impl_->ds_tile, 3, o3);
+    vkCmdDispatch(cmd, tx, ty, 1);
+  }
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_xyb);
-    vkCmdPushConstants(cmd, impl_->pl_xyb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &count);
-    for (int p = p_beg; p < p_end; ++p) {
+  // 6-scale SSIMULACRA2 pyramid on DEVICE_LOCAL VRAM (scale 0 reuses scale-0 XYB directly)
+  if (impl_->s2_num_scales > 0) {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_s2);
+    for (int p = 0; p < num_pairs; ++p) {
       const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
-      const uint32_t o2[2] = {ioff, ioff};
-      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_src, 2, o2);
-      vkCmdDispatch(cmd, (count + 255) / 256, 1, 1);
-      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_enc, 2, o2);
-      vkCmdDispatch(cmd, (count + 255) / 256, 1, 1);
-    }
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 1, &b2, 0, nullptr, 0, nullptr);
-
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_tile);
-    vkCmdPushConstants(cmd, impl_->pl_tile, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, tile_pc);
-    for (int p = p_beg; p < p_end; ++p) {
-      const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
-      const uint32_t toff = static_cast<uint32_t>(p * impl_->tile_stride);
-      const uint32_t o3[3] = {ioff, ioff, toff};
-      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_tile, 0, 1, &impl_->ds_tile, 3, o3);
+      const uint32_t o3[3] = {ioff, ioff, 0u};
+      const uint32_t s2_pc[4] = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), tx,
+                                 static_cast<uint32_t>(p) * impl_->s2_tiles_per_pair};
+      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_s2, 0, 1, &impl_->ds_s2, 3, o3);
+      vkCmdPushConstants(cmd, impl_->pl_s2, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, s2_pc);
       vkCmdDispatch(cmd, tx, ty, 1);
     }
 
-    // 6-scale SSIMULACRA2 pyramid on DEVICE_LOCAL VRAM (scale 0 reuses scale-0 XYB directly)
-    if (impl_->s2_num_scales > 0) {
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_s2);
-      for (int p = p_beg; p < p_end; ++p) {
-        const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
-        const uint32_t o3[3] = {ioff, ioff, 0u};
-        const uint32_t s2_pc[4] = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), tx,
-                                   static_cast<uint32_t>(p) * impl_->s2_tiles_per_pair};
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_s2, 0, 1, &impl_->ds_s2, 3, o3);
-        vkCmdPushConstants(cmd, impl_->pl_s2, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, s2_pc);
-        vkCmdDispatch(cmd, tx, ty, 1);
-      }
-
-      for (int s = 1; s < impl_->s2_num_scales; ++s) {
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b_rw, 0, nullptr, 0, nullptr);
-        const int dst_k = (s - 1) & 1;
-        const uint32_t down_pc[4] = {static_cast<uint32_t>(impl_->s2_w[s - 1]),
-                                     static_cast<uint32_t>(impl_->s2_h[s - 1]),
-                                     static_cast<uint32_t>(impl_->s2_w[s]),
-                                     static_cast<uint32_t>(impl_->s2_h[s])};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_down);
-        vkCmdPushConstants(cmd, impl_->pl_down, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, down_pc);
-        for (int p = p_beg; p < p_end; ++p) {
-          const uint32_t doff = static_cast<uint32_t>(p * impl_->ds_stride);
-          if (s == 1) {
-            const uint32_t o2[2] = {static_cast<uint32_t>(p * impl_->img_stride), doff};
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_0_src, 2, o2);
-            vkCmdDispatch(cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_0_enc, 2, o2);
-            vkCmdDispatch(cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
-          } else {
-            const int src_k = (s - 2) & 1;
-            const uint32_t o2[2] = {doff, doff};
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_ping_src[src_k], 2, o2);
-            vkCmdDispatch(cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_ping_enc[src_k], 2, o2);
-            vkCmdDispatch(cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
-          }
-        }
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
-        const uint32_t count_s = static_cast<uint32_t>(impl_->s2_w[s] * impl_->s2_h[s]);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_xyb);
-        vkCmdPushConstants(cmd, impl_->pl_xyb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &count_s);
-        for (int p = p_beg; p < p_end; ++p) {
-          const uint32_t o2[2] = {static_cast<uint32_t>(p * impl_->ds_stride),
-                                  static_cast<uint32_t>(p * impl_->img_stride)};
-          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_ds_src[dst_k], 2, o2);
-          vkCmdDispatch(cmd, (count_s + 255) / 256, 1, 1);
-          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_ds_enc[dst_k], 2, o2);
-          vkCmdDispatch(cmd, (count_s + 255) / 256, 1, 1);
-        }
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_s2);
-        for (int p = p_beg; p < p_end; ++p) {
-          const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
-          const uint32_t o3[3] = {ioff, ioff, 0u};
-          const uint32_t s2_pc[4] = {static_cast<uint32_t>(impl_->s2_w[s]),
-                                     static_cast<uint32_t>(impl_->s2_h[s]), impl_->s2_tx[s],
-                                     static_cast<uint32_t>(p) * impl_->s2_tiles_per_pair + impl_->s2_tile_base[s]};
-          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_s2, 0, 1, &impl_->ds_s2, 3, o3);
-          vkCmdPushConstants(cmd, impl_->pl_s2, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, s2_pc);
+    VkMemoryBarrier b_rw{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    for (int s = 1; s < impl_->s2_num_scales; ++s) {
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b_rw, 0, nullptr, 0, nullptr);
+      const int dst_k = (s - 1) & 1;
+      const uint32_t down_pc[4] = {static_cast<uint32_t>(impl_->s2_w[s - 1]),
+                                   static_cast<uint32_t>(impl_->s2_h[s - 1]),
+                                   static_cast<uint32_t>(impl_->s2_w[s]),
+                                   static_cast<uint32_t>(impl_->s2_h[s])};
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_down);
+      vkCmdPushConstants(cmd, impl_->pl_down, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, down_pc);
+      for (int p = 0; p < num_pairs; ++p) {
+        const uint32_t doff = static_cast<uint32_t>(p * impl_->ds_stride);
+        if (s == 1) {
+          const uint32_t o2[2] = {static_cast<uint32_t>(p * impl_->img_stride), doff};
+          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_0_src, 2, o2);
+          vkCmdDispatch(cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
+          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_0_enc, 2, o2);
+          vkCmdDispatch(cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
+        } else {
+          const int src_k = (s - 2) & 1;
+          const uint32_t o2[2] = {doff, doff};
+          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_ping_src[src_k], 2, o2);
+          vkCmdDispatch(cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
+          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_down, 0, 1, &impl_->ds_down_ping_enc[src_k], 2, o2);
           vkCmdDispatch(cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
         }
       }
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
+      const uint32_t count_s = static_cast<uint32_t>(impl_->s2_w[s] * impl_->s2_h[s]);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_xyb);
+      vkCmdPushConstants(cmd, impl_->pl_xyb, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &count_s);
+      for (int p = 0; p < num_pairs; ++p) {
+        const uint32_t o2[2] = {static_cast<uint32_t>(p * impl_->ds_stride),
+                                static_cast<uint32_t>(p * impl_->img_stride)};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_ds_src[dst_k], 2, o2);
+        vkCmdDispatch(cmd, (count_s + 255) / 256, 1, 1);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_xyb, 0, 1, &impl_->ds_xyb_ds_enc[dst_k], 2, o2);
+        vkCmdDispatch(cmd, (count_s + 255) / 256, 1, 1);
+      }
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b2, 0, nullptr, 0, nullptr);
+      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pipe_s2);
+      for (int p = 0; p < num_pairs; ++p) {
+        const uint32_t ioff = static_cast<uint32_t>(p * impl_->img_stride);
+        const uint32_t o3[3] = {ioff, ioff, 0u};
+        const uint32_t s2_pc[4] = {static_cast<uint32_t>(impl_->s2_w[s]),
+                                   static_cast<uint32_t>(impl_->s2_h[s]), impl_->s2_tx[s],
+                                   static_cast<uint32_t>(p) * impl_->s2_tiles_per_pair + impl_->s2_tile_base[s]};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, impl_->pl_s2, 0, 1, &impl_->ds_s2, 3, o3);
+        vkCmdPushConstants(cmd, impl_->pl_s2, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, s2_pc);
+        vkCmdDispatch(cmd, impl_->s2_tx[s], impl_->s2_ty[s], 1);
+      }
     }
-
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 1, &b3, 0, nullptr, 0, nullptr);
-    const VkDeviceSize tile_off = impl_->tile_stride * p_beg;
-    VkBufferCopy cp_out{tile_off, tile_off, impl_->tile_stride * slice_pairs};
-    vkCmdCopyBuffer(cmd, impl_->dev_tiles.buf, impl_->stg_tiles.buf, 1, &cp_out);
-    if (impl_->s2_tiles_per_pair > 0) {
-      VkBufferCopy cp_s2{s2_pair_bytes * p_beg, s2_pair_bytes * p_beg, s2_pair_bytes * slice_pairs};
-      vkCmdCopyBuffer(cmd, impl_->dev_s2_tiles.buf, impl_->stg_s2_tiles.buf, 1, &cp_s2);
-    }
-    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
   }
 
-  // Submit each slice independently to create fine-grained WDDM DMA preemption boundaries.
-  vkResetFences(impl_->device, 1, &impl_->fence);
-  for (int sl = 0; sl < num_slices; ++sl) {
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &impl_->cmds[static_cast<size_t>(sl)];
-    VkFence sig_fence = (sl + 1 == num_slices) ? impl_->fence : VK_NULL_HANDLE;
-    if (vkQueueSubmit(impl_->queue, 1, &si, sig_fence) != VK_SUCCESS) {
-      vkQueueWaitIdle(impl_->queue);
-      return false;
-    }
+  VkMemoryBarrier b3{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b3, 0, nullptr, 0, nullptr);
+  VkBufferCopy cp_out{0, 0, copy_tile};
+  vkCmdCopyBuffer(cmd, impl_->dev_tiles.buf, impl_->stg_tiles.buf, 1, &cp_out);
+  if (impl_->s2_tiles_per_pair > 0) {
+    VkBufferCopy cp_s2{0, 0, static_cast<VkDeviceSize>(impl_->s2_tiles_per_pair) * num_pairs * sizeof(S2TileHost)};
+    vkCmdCopyBuffer(cmd, impl_->dev_s2_tiles.buf, impl_->stg_s2_tiles.buf, 1, &cp_s2);
   }
+  if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
+
+  if (!impl_->submit(false)) return false;
   impl_->pending_pairs = num_pairs;
   impl_->pending_ntiles = static_cast<int>(tx * ty);
   return true;

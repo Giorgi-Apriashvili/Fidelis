@@ -27,7 +27,7 @@ Worst Scene Windows (Diagnostic Breakdown):
 | Field | Meaning |
 | :--- | :--- |
 | `Source` | Source filename, active dimensions (`WxH`), frame rate, bit depth, and active decoder backend (`AviSynth+ (.avs)`, `AviSynth+ (BestSource/...)`, `FFmpeg Stream`, or `Native Y4M`). |
-| `Compute` | Execution backend: `Vulkan (<GPU>) + AVX2 (<N>T)` when Vulkan 1.3 compute shaders handle 6-scale SSIMULACRA2 and Butteraugli alongside `<N>` AVX2 CPU threads (preferring a dedicated async-compute queue with cooperative low global priority and sliced batch submissions to keep desktop compositing responsive), or `CPU AVX2 (<N>T)` when running pure CPU. |
+| `Compute` | Execution backend: `Vulkan (<GPU>) + AVX2 (<N>T)` when Vulkan 1.3 compute shaders handle 6-scale SSIMULACRA2 and Butteraugli alongside `<N>` AVX2 CPU threads (using a dedicated async-compute queue and `HOST_CACHED` staging buffers), or `CPU AVX2 (<N>T)` when running pure CPU. |
 | `Content Profile` | Dominant film-grain regime voted across evaluated frames (see [Content Profiles & Pillar Weights](#content-profiles--pillar-weights)). |
 | `Evaluated` | Total sampled frames evaluated after `--start`, `--frames`, and `--every`. |
 | `Date` | Local wall-clock timestamp (`YYYY-MM-DD HH:MM:SS`) recorded in console and `--log` reports. |

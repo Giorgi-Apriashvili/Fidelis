@@ -136,7 +136,7 @@ FIDELIS_TEST(vulkan_batched_async_device_local_8_frames) {
   REQUIRE_NEAR(staged[1].butter_peak_local, res[5].butter_peak_local, 1e-5);
 }
 
-FIDELIS_TEST(vulkan_sliced_batch_16_frames_cpu_parity) {
+FIDELIS_TEST(vulkan_batched_staging_16_frames_cpu_parity) {
   auto vk = VulkanComputeEngine::try_create();
   if (!vk || !vk->is_available()) {
     if (const char* req = std::getenv("FIDELIS_REQUIRE_VULKAN"); req && req[0] != '\0') {

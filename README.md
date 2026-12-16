@@ -30,7 +30,7 @@ Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(
   - **Auto-Crop with Warning**: Automatically detects letterbox/pillarbox borders when comparing an uncropped source against a cropped encode, verifies spatial alignment (rejecting downscaled mismatches), applies zero-copy cropping, and logs a `[WARN]` notice.
   - **Frame-Sync Offset Detection**: Checks `±2` frame drift across random-access sources and warns/aligns automatically.
 - **1-to-N Multi-Threaded CPU + Vulkan GPU Compute Pipeline**:
-  - Decodes `source` once via double-buffered background async decoding, caches source pyramids/features per unique crop, and co-schedules a persistent work-stealing `ThreadPool` (AVX2 `CVVDP` + `GrainTexture`) concurrently with batched `DEVICE_LOCAL` Vulkan 1.3 SPIR-V compute shaders (6-scale `SSIMULACRA2` + mutual-masked `Butteraugli`) on a dedicated async-compute queue with sliced WDDM submissions to preserve desktop responsiveness, with full AVX2 CPU fallback.
+  - Decodes `source` once via double-buffered background async decoding, caches source pyramids/features per unique crop, and co-schedules a persistent work-stealing `ThreadPool` (AVX2 `CVVDP` + `GrainTexture`) concurrently with batched `DEVICE_LOCAL` Vulkan 1.3 SPIR-V compute shaders (6-scale `SSIMULACRA2` + mutual-masked `Butteraugli`) using a dedicated async-compute queue and `HOST_CACHED` staging buffers, with full AVX2 CPU fallback.
 - **SDR Production Ready + HDR Hooks Wired**:
   - Full SDR BT.709/BT.601 BT.1886/sRGB support today, with `BT2020_NCL`, SMPTE ST.2084 `PQ_HDR10`, and ARIB STD-B67 `HLG` EOTF hooks already implemented and unit-tested.
 
