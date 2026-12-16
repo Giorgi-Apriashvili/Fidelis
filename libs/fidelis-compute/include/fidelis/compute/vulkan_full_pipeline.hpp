@@ -2,6 +2,7 @@
 
 #include "fidelis/core/thread_pool.hpp"
 #include "fidelis/core/types.hpp"
+#include "fidelis/metrics/banding.hpp"
 #include "fidelis/metrics/butteraugli.hpp"
 #include "fidelis/metrics/cvvdp.hpp"
 #include "fidelis/metrics/grain_texture.hpp"
@@ -18,6 +19,7 @@ struct FullGpuFrameResult {
   metrics::GrainFrameResult gr;
   metrics::ButteraugliResult bu;
   metrics::CvvdpFrameResult cv;
+  metrics::BandingFrameResult band;
 };
 
 class VulkanFullPipeline {

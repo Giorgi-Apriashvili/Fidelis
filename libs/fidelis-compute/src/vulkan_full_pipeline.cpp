@@ -49,6 +49,15 @@ bool VulkanFullPipeline::evaluate_batch(
   const uint32_t n_px = impl_->plane_floats;
   const uint32_t tx16 = impl_->tile16_x, ty16 = impl_->tile16_y;
   const uint32_t tx32 = impl_->tile32_x, ty32 = impl_->tile32_y;
+  const bool band_is_hdr = (cvvdp_cfg.transfer == core::ColorTransfer::PQ_HDR10 ||
+                            cvvdp_cfg.transfer == core::ColorTransfer::HLG);
+  const float band_nit_scale = band_is_hdr ? -100.0f : cvvdp_cfg.peak_nits;
+  if (total_prev == 0) {
+    impl_->band_src_temp.reset();
+    impl_->band_enc_temp.assign(static_cast<size_t>(n_enc), metrics::BandingTemporalState{});
+  } else if (impl_->band_enc_temp.size() != static_cast<size_t>(n_enc)) {
+    impl_->band_enc_temp.resize(static_cast<size_t>(n_enc));
+  }
   VkCommandBuffer cmd = impl_->cmd;
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -122,12 +131,15 @@ bool VulkanFullPipeline::evaluate_batch(
     vkCmdDispatch(cmd, tx32, ty32, 1);
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &b_crw, 0, nullptr, 0, nullptr);
+    impl_->record_banding_frame(true, static_cast<uint32_t>(b), band_nit_scale, cvvdp_cfg.black_nits);
   }
 
   vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                        0, 1, &b_c2t, 0, nullptr, 0, nullptr);
   VkBufferCopy cp_gsrc{0, 0, static_cast<VkDeviceSize>(impl_->ntiles32) * count * sizeof(GrainTileOutHost)};
   vkCmdCopyBuffer(cmd, impl_->dev_grain_src.buf, impl_->stg_grain_src.buf, 1, &cp_gsrc);
+  VkBufferCopy cp_bsrc{0, 0, static_cast<VkDeviceSize>(impl_->ntiles16) * count * sizeof(metrics::BandingTileStats)};
+  vkCmdCopyBuffer(cmd, impl_->dev_band_src_tiles.buf, impl_->stg_band_src.buf, 1, &cp_bsrc);
   if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
   if (!impl_->submit_and_wait()) return false;
 
@@ -140,10 +152,13 @@ bool VulkanFullPipeline::evaluate_batch(
     out_source_regimes[static_cast<size_t>(b)] = src_grain[static_cast<size_t>(b)].regime;
   }
 
-  // === Step B: Per-encode full GPU evaluation (Color + SSIMU2 + Butteraugli + Grain + CVVDP) ===
+  // === Step B: Per-encode full GPU evaluation (Color + SSIMU2 + Butteraugli + Grain + CVVDP + Banding) ===
   out_results.resize(static_cast<size_t>(n_enc));
   const float fps_scale = static_cast<float>(std::clamp(cvvdp_cfg.fps / 24.0, 0.7, 1.6));
   const uint32_t zero2[2] = {0u, 0u};
+  const metrics::BandingTemporalState band_src_start = impl_->band_src_temp;
+  metrics::BandingTemporalState band_src_end = band_src_start;
+  const auto* bsrc_base = static_cast<const metrics::BandingTileStats*>(impl_->stg_band_src.mapped);
 
   for (int e = 0; e < n_enc; ++e) {
     std::vector<ColorPush> enc_color_pcs(static_cast<size_t>(count));
@@ -323,6 +338,7 @@ bool VulkanFullPipeline::evaluate_batch(
       vkCmdDispatch(cmd, tx32, ty32, 1);
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            0, 1, &b_crw, 0, nullptr, 0, nullptr);
+      impl_->record_banding_frame(false, static_cast<uint32_t>(b), band_nit_scale, cvvdp_cfg.black_nits);
     }
 
     // 4. 4-Channel x 5-Band Spatio-Temporal CVVDP
@@ -442,6 +458,8 @@ bool VulkanFullPipeline::evaluate_batch(
       VkBufferCopy cp_cv{0, 0, static_cast<VkDeviceSize>(impl_->cv_tiles_per_ch) * 4 * count * sizeof(float)};
       vkCmdCopyBuffer(cmd, impl_->dev_cvvdp.buf, impl_->stg_cvvdp.buf, 1, &cp_cv);
     }
+    VkBufferCopy cp_be{0, 0, static_cast<VkDeviceSize>(impl_->ntiles16) * count * sizeof(metrics::BandingTileStats)};
+    vkCmdCopyBuffer(cmd, impl_->dev_band_enc_tiles.buf, impl_->stg_band_enc.buf, 1, &cp_be);
 
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
     if (!impl_->submit_and_wait()) return false;
@@ -473,7 +491,19 @@ bool VulkanFullPipeline::evaluate_batch(
                                     impl_->cv_tiles_per_ch);
       }
     });
+
+    const auto* benc_base = static_cast<const metrics::BandingTileStats*>(impl_->stg_band_enc.mapped);
+    metrics::BandingTemporalState band_src_cur = band_src_start;
+    for (int b = 0; b < count; ++b) {
+      er[static_cast<size_t>(b)].band = metrics::reduce_banding_tiles(
+          benc_base + static_cast<size_t>(b) * impl_->ntiles16,
+          bsrc_base + static_cast<size_t>(b) * impl_->ntiles16,
+          static_cast<int>(tx16), static_cast<int>(ty16), frame_stride,
+          &impl_->band_enc_temp[static_cast<size_t>(e)], &band_src_cur);
+    }
+    if (e == 0) band_src_end = std::move(band_src_cur);
   }
+  impl_->band_src_temp = std::move(band_src_end);
   return true;
 }
 

@@ -72,6 +72,19 @@ struct BuEvalPush {
 };
 static_assert(sizeof(BuEvalPush) == 24);
 
+struct BandJndPush {
+  uint32_t count, rgb_off, jnd_off, nits_off;
+  float nit_scale, black_nits;
+};
+static_assert(sizeof(BandJndPush) == 24);
+
+struct BandEvalPush {
+  uint32_t w0, h0, w1, h1;
+  uint32_t w2, h2, w3, h3;
+  uint32_t num_scales, tiles_x, tile_out_off, pad0;
+};
+static_assert(sizeof(BandEvalPush) == 48);
+
 struct S2TileHost {
   float v[20];
 };
@@ -161,6 +174,7 @@ struct VulkanFullPipeline::Impl {
   VkDescriptorSetLayout dsl_buf4 = VK_NULL_HANDLE;
   VkDescriptorSetLayout dsl_buf5 = VK_NULL_HANDLE;
   VkDescriptorSetLayout dsl_buf6 = VK_NULL_HANDLE;
+  VkDescriptorSetLayout dsl_buf7 = VK_NULL_HANDLE;
   VkDescriptorSetLayout dsl_buf11 = VK_NULL_HANDLE;
 
   // Pipelines & layouts
@@ -170,6 +184,7 @@ struct VulkanFullPipeline::Impl {
   VkPipelineLayout pl_gluma = VK_NULL_HANDLE, pl_gtiles = VK_NULL_HANDLE;
   VkPipelineLayout pl_cvtemp = VK_NULL_HANDLE, pl_cvdiff = VK_NULL_HANDLE, pl_cveval = VK_NULL_HANDLE;
   VkPipelineLayout pl_bumask = VK_NULL_HANDLE, pl_bueval = VK_NULL_HANDLE;
+  VkPipelineLayout pl_bjnd = VK_NULL_HANDLE, pl_beval = VK_NULL_HANDLE;
 
   VkPipeline pipe_xyb = VK_NULL_HANDLE, pipe_down = VK_NULL_HANDLE;
   VkPipeline pipe_s2 = VK_NULL_HANDLE;
@@ -177,6 +192,7 @@ struct VulkanFullPipeline::Impl {
   VkPipeline pipe_gluma = VK_NULL_HANDLE, pipe_gtiles = VK_NULL_HANDLE;
   VkPipeline pipe_cvtemp = VK_NULL_HANDLE, pipe_cvdiff = VK_NULL_HANDLE, pipe_cveval = VK_NULL_HANDLE;
   VkPipeline pipe_bumask = VK_NULL_HANDLE, pipe_bueval = VK_NULL_HANDLE;
+  VkPipeline pipe_bjnd = VK_NULL_HANDLE, pipe_beval = VK_NULL_HANDLE;
 
   VkDescriptorPool dpool = VK_NULL_HANDLE;
   // Dynamic SSBO sets (existing SSIMULACRA2 + 3-plane downsample)
@@ -198,9 +214,17 @@ struct VulkanFullPipeline::Impl {
   VkDescriptorSet ds_cv_temp = VK_NULL_HANDLE;
   VkDescriptorSet ds_cv_bdiff[2]{}, ds_cv_eval[2]{};
   VkDescriptorSet ds_bu_mask = VK_NULL_HANDLE, ds_bu_eval = VK_NULL_HANDLE;
+  // Banding descriptor sets
+  VkDescriptorSet ds_bjnd_src = VK_NULL_HANDLE, ds_bjnd_enc = VK_NULL_HANDLE;
+  VkDescriptorSet ds_bblur_h_raw = VK_NULL_HANDLE, ds_bblur_v_s0 = VK_NULL_HANDLE;
+  VkDescriptorSet ds_bblur_h_ds = VK_NULL_HANDLE;
+  VkDescriptorSet ds_bblur_v_s[3]{};
+  VkDescriptorSet ds_bdown[3]{};
+  VkDescriptorSet ds_beval_src = VK_NULL_HANDLE, ds_beval_enc = VK_NULL_HANDLE;
 
   // Staging (HOST_CACHED)
   vkfull::GpuBuffer stg_raw, stg_bu_tiles, stg_s2_tiles, stg_grain_src, stg_grain_enc, stg_cvvdp;
+  vkfull::GpuBuffer stg_band_src, stg_band_enc;
   // DEVICE_LOCAL VRAM
   vkfull::GpuBuffer dev_raw, dev_src_rgb, dev_enc_rgb, dev_src_xyb, dev_enc_xyb;
   vkfull::GpuBuffer dev_ds_src[2], dev_ds_enc[2], dev_bu_slf, dev_bu_elf, dev_bu_tiles, dev_s2_tiles;
@@ -209,6 +233,8 @@ struct VulkanFullPipeline::Impl {
   vkfull::GpuBuffer dev_grain_src, dev_grain_enc;
   vkfull::GpuBuffer dev_perc, dev_lin, dev_g1, dev_g2, dev_g4, dev_blur_tmp;
   vkfull::GpuBuffer dev_cv_pyr[2], dev_cv_bdiff, dev_cv_mraw, dev_cv_mblur, dev_cvvdp;
+  vkfull::GpuBuffer dev_band_jraw, dev_band_nits, dev_band_ds, dev_band_s[4];
+  vkfull::GpuBuffer dev_band_src_tiles, dev_band_enc_tiles;
 
   int alloc_w = 0, alloc_h = 0, alloc_cap = 0, alloc_enc = 0;
   VkDeviceSize alloc_raw_stride = 0;
@@ -220,13 +246,20 @@ struct VulkanFullPipeline::Impl {
   uint32_t s2_tx[6]{}, s2_ty[6]{}, s2_tile_base[6]{}, s2_tiles_per_pair = 0;
   int cv_num_bands = 0, cv_w[5]{}, cv_h[5]{};
   uint32_t cv_tx[5]{}, cv_ty[5]{}, cv_tile_base[5]{}, cv_tiles_per_ch = 0;
+  int band_num_scales = 0, band_w[4]{}, band_h[4]{};
+  metrics::BandingTemporalState band_src_temp;
+  std::vector<metrics::BandingTemporalState> band_enc_temp;
 
   void destroy_buffers();
+  void destroy_banding_resources();
   ~Impl();
   bool submit_and_wait();
+  bool init_banding_pipelines();
+  bool ensure_banding_capacity(int w, int h, int new_cap);
   bool ensure_capacity(int w, int h, int cap, int n_enc, VkDeviceSize raw_stride);
   void record_blur(VkDescriptorSet ds_h, VkDescriptorSet ds_v, uint32_t w, uint32_t h, float sigma,
                    uint32_t src_off = 0u, uint32_t dst_off = 0u);
+  void record_banding_frame(bool is_src, uint32_t frame_idx, float nit_scale, float black_nits);
 };
 
 }  // namespace fidelis::compute

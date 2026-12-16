@@ -79,12 +79,17 @@ void VulkanFullPipeline::Impl::destroy_buffers() {
   dev_cv_pyr[0].destroy(device); dev_cv_pyr[1].destroy(device);
   dev_cv_bdiff.destroy(device); dev_cv_mraw.destroy(device); dev_cv_mblur.destroy(device);
   dev_cvvdp.destroy(device);
+  stg_band_src.destroy(device); stg_band_enc.destroy(device);
+  dev_band_jraw.destroy(device); dev_band_nits.destroy(device); dev_band_ds.destroy(device);
+  for (int s = 0; s < 4; ++s) dev_band_s[s].destroy(device);
+  dev_band_src_tiles.destroy(device); dev_band_enc_tiles.destroy(device);
 }
 
 VulkanFullPipeline::Impl::~Impl() {
   if (device) {
     vkDeviceWaitIdle(device);
     destroy_buffers();
+    destroy_banding_resources();
     if (dpool) vkDestroyDescriptorPool(device, dpool, nullptr);
     auto dp = [&](VkPipeline& p, VkPipelineLayout& pl) {
       if (p) vkDestroyPipeline(device, p, nullptr);
@@ -301,7 +306,7 @@ bool VulkanFullPipeline::Impl::ensure_capacity(int w, int h, int cap, int n_enc,
 
   alloc_w = w; alloc_h = h; alloc_cap = new_cap; alloc_enc = new_enc;
   alloc_raw_stride = new_raw_stride;
-  return true;
+  return ensure_banding_capacity(w, h, new_cap);
 }
 
 void VulkanFullPipeline::Impl::record_blur(VkDescriptorSet ds_h, VkDescriptorSet ds_v, uint32_t w, uint32_t h,
@@ -338,7 +343,11 @@ int VulkanFullPipeline::max_batch_frames(int width, int height) const noexcept {
   const int64_t px = static_cast<int64_t>(width) * height;
   return (px > 2'200'000) ? 4 : 8;
 }
-void VulkanFullPipeline::reset_temporal_state() noexcept {}
+void VulkanFullPipeline::reset_temporal_state() noexcept {
+  if (!impl_) return;
+  impl_->band_src_temp.reset();
+  for (auto& s : impl_->band_enc_temp) s.reset();
+}
 
 std::unique_ptr<VulkanFullPipeline> VulkanFullPipeline::try_create() {
 #ifdef _WIN32
@@ -453,10 +462,10 @@ std::unique_ptr<VulkanFullPipeline> VulkanFullPipeline::try_create() {
   }
 
   VkDescriptorPoolSize ps[2] = {
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 64},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 140}};
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 80},
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 200}};
   VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-  dpci.maxSets = 64; dpci.poolSizeCount = 2; dpci.pPoolSizes = ps;
+  dpci.maxSets = 80; dpci.poolSizeCount = 2; dpci.pPoolSizes = ps;
   if (vkCreateDescriptorPool(im->device, &dpci, nullptr, &im->dpool) != VK_SUCCESS) return nullptr;
 
   VkDescriptorSetLayout layouts[38] = {
@@ -494,6 +503,7 @@ std::unique_ptr<VulkanFullPipeline> VulkanFullPipeline::try_create() {
   im->ds_cv_bdiff[0] = sets[32]; im->ds_cv_bdiff[1] = sets[33];
   im->ds_cv_eval[0] = sets[34]; im->ds_cv_eval[1] = sets[35];
   im->ds_bu_mask = sets[36]; im->ds_bu_eval = sets[37];
+  if (!im->init_banding_pipelines()) return nullptr;
 
   return std::unique_ptr<VulkanFullPipeline>(new VulkanFullPipeline(std::move(im)));
 }
