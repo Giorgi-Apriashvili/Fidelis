@@ -1,0 +1,47 @@
+name: wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'wiki/**'
+      - '.github/workflows/wiki.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-wiki:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync wiki/*.md to GitHub Wiki
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          WIKI_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+
+          # GitHub only creates the backing .wiki.git repo after the first page is saved once in the Web UI.
+          if ! git ls-remote "$WIKI_URL" >/dev/null 2>&1; then
+            echo "::notice title=GitHub Wiki one-time bootstrap required::Open https://github.com/${GITHUB_REPOSITORY}/wiki, click 'Create the first page' and 'Save Page' once, then run the 'wiki' workflow (Actions -> wiki -> Run workflow) to publish all wiki/*.md pages."
+            exit 0
+          fi
+
+          git clone "$WIKI_URL" /tmp/wiki-repo
+          find /tmp/wiki-repo -maxdepth 1 -type f -name '*.md' -delete
+          cp wiki/*.md /tmp/wiki-repo/
+
+          cd /tmp/wiki-repo
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "GitHub Wiki is already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all
+          git commit -m "docs(wiki): sync from main@${GITHUB_SHA::7}"
+          git push origin HEAD

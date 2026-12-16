@@ -12,6 +12,8 @@
 
 **Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film & Blu-ray video encoding workflows. It grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a calibrated **`0.00 – 100.00` Transparency Scale**.
 
+Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(M/P5)`, `Grain`, `Shad%`, `Peak`), Content Profile weights, JSON fields, diagnostic thresholds, and CLI options are documented in the **[GitHub Wiki](https://github.com/Giorgi-Apriashvili/Fidelis/wiki)** (source in [`wiki/`](wiki/Home.md)).
+
 ---
 
 ## Key Capabilities
