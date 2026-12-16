@@ -3,6 +3,8 @@ add_library(fidelis-metrics STATIC
   src/ssimulacra2.cpp
   src/grain_texture.cpp
   src/cvvdp.cpp
-  src/butteraugli.cpp)
+  src/butteraugli.cpp
+  src/banding.cpp
+  src/banding_reduce.cpp)
 target_include_directories(fidelis-metrics PUBLIC include)
 target_link_libraries(fidelis-metrics PUBLIC fidelis-color)
