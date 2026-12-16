@@ -118,8 +118,8 @@ ButteraugliResult evaluate_butteraugli(const color::Image3F& src_linear_rgb,
   for (int c = 0; c < 3; ++c) {
     sc.s_lf[c].allocate(w, h);
     sc.e_lf[c].allocate(w, h);
-    gaussian_blur_plane(sc.s_xyb.plane(c), w, h, sc.s_xyb.stride(), sc.s_lf[c].data(), sc.s_lf[c].stride(), sc.tmp, 1.4f);
-    gaussian_blur_plane(sc.e_xyb.plane(c), w, h, sc.e_xyb.stride(), sc.e_lf[c].data(), sc.e_lf[c].stride(), sc.tmp, 1.4f);
+    gaussian_blur_plane(sc.s_xyb.plane(c), w, h, sc.s_xyb.stride(), sc.s_lf[c].data(), sc.s_lf[c].stride(), sc.tmp, 1.5f);
+    gaussian_blur_plane(sc.e_xyb.plane(c), w, h, sc.e_xyb.stride(), sc.e_lf[c].data(), sc.e_lf[c].stride(), sc.tmp, 1.5f);
   }
   return evaluate_butteraugli_reuse_xyb(sc.s_xyb, sc.s_lf, sc.e_xyb, sc.e_lf, sc);
 }

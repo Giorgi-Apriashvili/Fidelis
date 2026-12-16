@@ -1,0 +1,72 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer SrcXyb { float src_xyb[]; };
+layout(std430, binding = 1) readonly buffer SrcLf { float src_lf[]; };
+layout(std430, binding = 2) readonly buffer EncXyb { float enc_xyb[]; };
+layout(std430, binding = 3) readonly buffer EncLf { float enc_lf[]; };
+layout(std430, binding = 4) readonly buffer MaskBlur { float mask_blur[]; };
+layout(std430, binding = 5) writeonly buffer OutTiles { float out_tiles[]; };
+
+layout(push_constant) uniform Push {
+  uint w, h, tiles_x, src_xyb_off, enc_xyb_off, tile_out_off;
+} pc;
+
+shared float sh_s3[256];
+shared float sh_sq[256];
+shared float sh_cnt[256];
+
+void main() {
+  uint lx = gl_LocalInvocationID.x;
+  uint ly = gl_LocalInvocationID.y;
+  uint lid = ly * 16u + lx;
+  uint x = gl_WorkGroupID.x * 16u + lx;
+  uint y = gl_WorkGroupID.y * 16u + ly;
+
+  float v_s3 = 0.0;
+  float v_sq = 0.0;
+  float v_cnt = 0.0;
+
+  if (x < pc.w && y < pc.h) {
+    uint n = pc.w * pc.h;
+    uint i = y * pc.w + x;
+    float minv = 1.0 / (1.0 + 16.0 * mask_blur[i]);
+
+    float sl0 = src_lf[i], el0 = enc_lf[i];
+    float sl1 = src_lf[n + i], el1 = enc_lf[n + i];
+    float sl2 = src_lf[2u * n + i], el2 = enc_lf[2u * n + i];
+
+    float dl0 = (sl0 - el0) * 10.5;
+    float dh0 = ((src_xyb[pc.src_xyb_off + i] - sl0) - (enc_xyb[pc.enc_xyb_off + i] - el0)) * 5.5 * minv;
+    float dl1 = (sl1 - el1) * 24.0;
+    float dh1 = ((src_xyb[pc.src_xyb_off + n + i] - sl1) - (enc_xyb[pc.enc_xyb_off + n + i] - el1)) * 18.0 * minv;
+    float dl2 = (sl2 - el2) * 6.5;
+    float dh2 = ((src_xyb[pc.src_xyb_off + 2u * n + i] - sl2) - (enc_xyb[pc.enc_xyb_off + 2u * n + i] - el2)) * 2.5 * minv;
+
+    float sq = dl0 * dl0 + dh0 * dh0 + dl1 * dl1 + dh1 * dh1 + dl2 * dl2 + dh2 * dh2;
+    float d = sqrt(sq);
+    v_s3 = d * sq;
+    v_sq = sq;
+    v_cnt = 1.0;
+  }
+
+  sh_s3[lid] = v_s3;
+  sh_sq[lid] = v_sq;
+  sh_cnt[lid] = v_cnt;
+  barrier();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) {
+      sh_s3[lid] += sh_s3[lid + s];
+      sh_sq[lid] += sh_sq[lid + s];
+      sh_cnt[lid] += sh_cnt[lid + s];
+    }
+    barrier();
+  }
+
+  if (lid == 0u) {
+    uint o = pc.tile_out_off + (gl_WorkGroupID.y * pc.tiles_x + gl_WorkGroupID.x) * 2u;
+    out_tiles[o + 0u] = sh_s3[0];
+    out_tiles[o + 1u] = (sh_cnt[0] > 0.0) ? sqrt(sh_sq[0] / sh_cnt[0]) : 0.0;
+  }
+}
