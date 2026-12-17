@@ -23,6 +23,20 @@ std::optional<std::filesystem::path> GuiState::resolve_active_target_path() cons
     }
     return check_source_path;
   }
+  if (active_tab == ActiveTab::Lines) {
+    if (lines_result.has_value() && !lines_result->reports.empty()) {
+      const int idx = std::clamp(selected_report_idx, 0, static_cast<int>(lines_result->reports.size()) - 1);
+      const std::string& name = lines_result->reports[static_cast<size_t>(idx)].input_path;
+      for (const auto& p : lines_input_paths) {
+        if (p.filename().string() == name || p.string() == name) return p;
+      }
+    }
+    if (!lines_input_paths.empty()) {
+      const int idx = std::clamp(selected_input_idx, 0, static_cast<int>(lines_input_paths.size()) - 1);
+      return lines_input_paths[static_cast<size_t>(idx)];
+    }
+    return std::nullopt;
+  }
   if (band_result.has_value() && !band_result->reports.empty()) {
     const int idx = std::clamp(selected_report_idx, 0, static_cast<int>(band_result->reports.size()) - 1);
     const std::string& name = band_result->reports[static_cast<size_t>(idx)].input_path;
@@ -38,7 +52,9 @@ std::optional<std::filesystem::path> GuiState::resolve_active_target_path() cons
 }
 
 std::optional<std::filesystem::path> GuiState::resolve_active_ref_path() const {
-  return (active_tab == ActiveTab::Check) ? check_source_path : band_ref_path;
+  if (active_tab == ActiveTab::Check) return check_source_path;
+  if (active_tab == ActiveTab::Band) return band_ref_path;
+  return std::nullopt;
 }
 
 void GuiState::apply_preview_result(PreviewLoadResult& res) {
@@ -95,7 +111,9 @@ void GuiState::wait_for_preview() {
 void GuiState::refresh_inspector_sources(bool reload_frame) {
   const auto target_p = resolve_active_target_path();
   const auto ref_p = resolve_active_ref_path();
-  const auto all_targets = (active_tab == ActiveTab::Check) ? check_encode_paths : band_input_paths;
+  const auto all_targets = (active_tab == ActiveTab::Check) ? check_encode_paths
+                         : (active_tab == ActiveTab::Band)  ? band_input_paths
+                                                            : lines_input_paths;
   const uint64_t req_id = preview_req_id_.fetch_add(1, std::memory_order_relaxed) + 1;
 
   if (!target_p.has_value()) {
@@ -184,6 +202,12 @@ void GuiState::select_range(int idx) {
     if (idx >= 0 && idx < static_cast<int>(wins.size())) {
       seek_frame(wins[static_cast<size_t>(idx)].start_frame);
     }
+  } else if (active_tab == ActiveTab::Lines && lines_result.has_value() && !lines_result->reports.empty()) {
+    const size_t ri = static_cast<size_t>(std::clamp(selected_report_idx, 0, static_cast<int>(lines_result->reports.size()) - 1));
+    const auto& rgs = lines_result->reports[ri].dirty_ranges;
+    if (idx >= 0 && idx < static_cast<int>(rgs.size())) {
+      seek_frame(rgs[static_cast<size_t>(idx)].start_frame);
+    }
   }
 }
 
@@ -231,6 +255,15 @@ void GuiState::jump_prev_flagged() {
     if (ws.empty()) return;
     const int nxt = (selected_range_idx <= 0) ? static_cast<int>(ws.size()) - 1 : (selected_range_idx - 1);
     select_range(nxt);
+  } else if (active_tab == ActiveTab::Lines && lines_result.has_value() && !lines_result->reports.empty()) {
+    const size_t ri = static_cast<size_t>(std::clamp(selected_report_idx, 0, static_cast<int>(lines_result->reports.size()) - 1));
+    const auto& rgs = lines_result->reports[ri].dirty_ranges;
+    if (rgs.empty()) return;
+    int target = static_cast<int>(rgs.size()) - 1;
+    for (int i = static_cast<int>(rgs.size()) - 1; i >= 0; --i) {
+      if (rgs[static_cast<size_t>(i)].start_frame < current_frame) { target = i; break; }
+    }
+    select_range(target);
   }
 }
 
@@ -250,6 +283,15 @@ void GuiState::jump_next_flagged() {
     if (ws.empty()) return;
     const int nxt = (selected_range_idx + 1) % static_cast<int>(ws.size());
     select_range(nxt);
+  } else if (active_tab == ActiveTab::Lines && lines_result.has_value() && !lines_result->reports.empty()) {
+    const size_t ri = static_cast<size_t>(std::clamp(selected_report_idx, 0, static_cast<int>(lines_result->reports.size()) - 1));
+    const auto& rgs = lines_result->reports[ri].dirty_ranges;
+    if (rgs.empty()) return;
+    int target = 0;
+    for (size_t i = 0; i < rgs.size(); ++i) {
+      if (rgs[i].start_frame > current_frame) { target = static_cast<int>(i); break; }
+    }
+    select_range(target);
   }
 }
 
@@ -262,6 +304,10 @@ void GuiState::ensure_frame_rendered() {
   opts.ab_split_x = ab_split_x;
   opts.check_diff_heatmap = (active_tab == ActiveTab::Check);
   opts.sdr_white_nits = sdr_white_nits;
+  opts.compute_lines_info = (active_tab == ActiveTab::Lines || view_mode == InspectorViewMode::EdgeStrips);
+  opts.lines_auto_crop = lines_auto_crop;
+  opts.lines_threshold_jnd = lines_threshold_jnd;
+  opts.lines_manual_crop = parse_crop_opt();
   render_frame_bgra(cached_target_frame, cached_target_meta,
                     has_cached_ref ? &cached_ref_frame : nullptr,
                     has_cached_ref ? &cached_ref_meta : nullptr, opts, rendered);
@@ -277,6 +323,13 @@ void GuiState::update_hover_probe(int img_x, int img_y) {
 }
 
 std::expected<void, std::string> GuiState::export_conditional_reader(const std::filesystem::path& path) const {
+  if (active_tab == ActiveTab::Lines) {
+    if (!lines_result.has_value() || lines_result->reports.empty()) return std::unexpected("No dirty-lines results to export");
+    const size_t ri = static_cast<size_t>(std::clamp(selected_report_idx, 0, static_cast<int>(lines_result->reports.size()) - 1));
+    const std::vector<std::optional<int>> ovs = (ri < lines_range_overrides.size()) ? lines_range_overrides[ri] : std::vector<std::optional<int>>{};
+    return write_text_file(path, grading::format_lines_conditional_reader_text(
+                                     lines_result->reports[ri], *lines_result, lines_cr_config, path.filename().string(), ovs));
+  }
   if (!band_result.has_value() || band_result->reports.empty()) return std::unexpected("No banding results to export");
   const size_t ri = static_cast<size_t>(std::clamp(selected_report_idx, 0, static_cast<int>(band_result->reports.size()) - 1));
   const std::vector<std::optional<int>> ovs = (ri < band_range_overrides.size()) ? band_range_overrides[ri] : std::vector<std::optional<int>>{};
@@ -286,6 +339,14 @@ std::expected<void, std::string> GuiState::export_conditional_reader(const std::
 }
 
 std::string GuiState::build_avisynth_snippet(const std::string& cr_filename) const {
+  if (active_tab == ActiveTab::Lines) {
+    if (lines_result.has_value() && !lines_result->reports.empty()) {
+      const size_t ri = static_cast<size_t>(std::clamp(selected_report_idx, 0, static_cast<int>(lines_result->reports.size()) - 1));
+      const std::vector<std::optional<int>> ovs = (ri < lines_range_overrides.size()) ? lines_range_overrides[ri] : std::vector<std::optional<int>>{};
+      return grading::format_lines_avisynth_snippet(lines_result->reports[ri], lines_cr_config, cr_filename, ovs);
+    }
+    return "# Run Dirty-Lines scan to generate AviSynth+ ContinuityFixer / BalanceBorders / FillMargins snippet.\n";
+  }
   std::vector<int> ids;
   if (band_result.has_value() && !band_result->reports.empty()) {
     const size_t ri = static_cast<size_t>(std::clamp(selected_report_idx, 0, static_cast<int>(band_result->reports.size()) - 1));
@@ -305,12 +366,21 @@ std::string GuiState::default_log_filename() const {
     if (check_source_path.has_value()) return check_source_path->stem().string() + "_fidelis_check.log";
     return "fidelis_check.log";
   }
+  if (active_tab == ActiveTab::Lines) {
+    if (!lines_input_paths.empty()) return lines_input_paths[0].stem().string() + "_fidelis_lines.log";
+    return "fidelis_lines.log";
+  }
   if (band_ref_path.has_value()) return band_ref_path->stem().string() + "_fidelis_band.log";
   if (!band_input_paths.empty()) return band_input_paths[0].stem().string() + "_fidelis_band.log";
   return "fidelis_band.log";
 }
 
 std::expected<void, std::string> GuiState::export_replace_frames(const std::filesystem::path& path) const {
+  if (active_tab == ActiveTab::Lines) {
+    if (!lines_result.has_value() || lines_result->reports.empty()) return std::unexpected("No dirty-lines results to export");
+    const size_t ri = static_cast<size_t>(std::clamp(selected_report_idx, 0, static_cast<int>(lines_result->reports.size()) - 1));
+    return export_gui_lines_replace_frames(path, lines_result->reports[ri], *lines_result);
+  }
   if (!band_result.has_value() || band_result->reports.empty()) return std::unexpected("No banding results to export");
   const size_t ri = static_cast<size_t>(std::clamp(selected_report_idx, 0, static_cast<int>(band_result->reports.size()) - 1));
   return export_gui_replace_frames(path, band_result->reports[ri], *band_result);
@@ -322,6 +392,10 @@ std::expected<bool, std::string> GuiState::export_log(const std::filesystem::pat
     const std::string src = check_source_path ? check_source_path->filename().string() : "source";
     return export_gui_check_log(path, src, *check_result);
   }
+  if (active_tab == ActiveTab::Lines) {
+    if (!lines_result.has_value()) return std::unexpected("No dirty-lines results to export");
+    return export_gui_lines_log(path, *lines_result, lines_cr_config.preset);
+  }
   if (!band_result.has_value()) return std::unexpected("No banding results to export");
   return export_gui_band_log(path, *band_result);
 }
@@ -332,11 +406,19 @@ std::expected<void, std::string> GuiState::export_json(const std::filesystem::pa
     const std::string src = check_source_path ? check_source_path->string() : "source";
     return export_gui_check_json(path, src, *check_result);
   }
+  if (active_tab == ActiveTab::Lines) {
+    if (!lines_result.has_value()) return std::unexpected("No dirty-lines results to export");
+    return export_gui_lines_json(path, *lines_result, lines_cr_config.preset);
+  }
   if (!band_result.has_value()) return std::unexpected("No banding results to export");
   return export_gui_band_json(path, *band_result);
 }
 
 std::expected<void, std::string> GuiState::export_trace_csv(const std::filesystem::path& path) const {
+  if (active_tab == ActiveTab::Lines) {
+    if (!lines_result.has_value()) return std::unexpected("No dirty-lines trace to export");
+    return export_gui_lines_csv(path, *lines_result);
+  }
   if (!band_result.has_value()) return std::unexpected("No banding trace to export");
   return export_gui_band_csv(path, *band_result);
 }

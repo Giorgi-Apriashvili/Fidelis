@@ -5,6 +5,7 @@
 
 #include "fidelis/grading/banding_analyzer.hpp"
 #include "fidelis/grading/conditional_reader_export.hpp"
+#include "fidelis/grading/dirty_lines_analyzer.hpp"
 #include "fidelis/grading/transparency_grader.hpp"
 #include "fidelis/io/video_source.hpp"
 
@@ -20,7 +21,7 @@
 
 namespace fidelis::gui {
 
-enum class ActiveTab : uint8_t { Check = 0, Band = 1 };
+enum class ActiveTab : uint8_t { Check = 0, Band = 1, Lines = 2 };
 
 enum class EditField : uint8_t {
   None = 0,
@@ -41,12 +42,15 @@ struct GuiState {
   std::vector<std::filesystem::path> check_encode_paths;
   std::optional<std::filesystem::path> band_ref_path;
   std::vector<std::filesystem::path> band_input_paths;
+  std::vector<std::filesystem::path> lines_input_paths;
   int selected_input_idx = 0;
 
   // Shared scan settings
   grading::ComputeBackendPref backend = grading::ComputeBackendPref::Auto;
   io::DecoderBackend decoder = io::DecoderBackend::Auto;
   double band_threshold_jnd = 1.0;
+  double lines_threshold_jnd = 1.0;
+  bool lines_auto_crop = true;
   int start_frame = 0;
   int max_frames = 0;
   int frame_stride = 1;
@@ -56,6 +60,8 @@ struct GuiState {
   // Pre-check & post-check ConditionalReader configuration
   grading::ConditionalReaderConfig cr_config;
   std::vector<std::vector<std::optional<int>>> band_range_overrides;
+  grading::DirtyLinesCrConfig lines_cr_config;
+  std::vector<std::vector<std::optional<int>>> lines_range_overrides;
 
   // Inline text editing focus
   EditField active_edit = EditField::None;
@@ -63,6 +69,7 @@ struct GuiState {
   // Scan results
   std::optional<grading::GradeSessionResult> check_result;
   std::optional<grading::BandingSessionResult> band_result;
+  std::optional<grading::DirtyLinesSessionResult> lines_result;
   int selected_report_idx = 0;
   int selected_range_idx = -1;
   int range_scroll_offset = 0;
@@ -113,6 +120,8 @@ struct GuiState {
   void cycle_decoder();
   void cycle_stride();
   void adjust_threshold(double delta);
+  void toggle_lines_autocrop();
+  void cycle_repair_preset();
   void toggle_cr_mode();
   void adjust_category_cr_id(size_t cat_idx, int delta);
   void adjust_range_cr_id(size_t rep_idx, size_t range_idx, int delta);
@@ -166,8 +175,10 @@ struct GuiState {
   double pending_fps_ = 0.0;
   std::expected<grading::GradeSessionResult, std::string> pending_check_res_{std::unexpected("")};
   std::expected<grading::BandingSessionResult, std::string> pending_band_res_{std::unexpected("")};
+  std::expected<grading::DirtyLinesSessionResult, std::string> pending_lines_res_{std::unexpected("")};
   bool has_pending_check_ = false;
   bool has_pending_band_ = false;
+  bool has_pending_lines_ = false;
 
   std::thread update_thread_;
   std::mutex update_mtx_;

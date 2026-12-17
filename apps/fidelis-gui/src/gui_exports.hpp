@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fidelis/grading/dirty_lines_export.hpp"
 #include "fidelis/grading/report_format.hpp"
 #include "fidelis/io/video_source.hpp"
 
@@ -84,6 +85,37 @@ inline std::expected<void, std::string> export_gui_check_json(
     const std::string& source_name,
     const grading::GradeSessionResult& sess) {
   return write_text_file(path, grading::serialize_check_json(source_name, sess));
+}
+
+inline std::expected<bool, std::string> export_gui_lines_log(
+    const std::filesystem::path& path,
+    const grading::DirtyLinesSessionResult& sess,
+    grading::EdgeRepairPreset preset) {
+  const std::string text = grading::format_lines_human_report(sess, preset, grading::current_local_timestamp());
+  bool appended = false;
+  auto ok = grading::append_log_report_file(path, text, appended);
+  if (!ok) return std::unexpected(ok.error());
+  return appended;
+}
+
+inline std::expected<void, std::string> export_gui_lines_json(
+    const std::filesystem::path& path,
+    const grading::DirtyLinesSessionResult& sess,
+    grading::EdgeRepairPreset preset) {
+  return write_text_file(path, grading::format_lines_json(sess, preset, false));
+}
+
+inline std::expected<void, std::string> export_gui_lines_csv(
+    const std::filesystem::path& path,
+    const grading::DirtyLinesSessionResult& sess) {
+  return write_text_file(path, grading::format_lines_trace_csv(sess));
+}
+
+inline std::expected<void, std::string> export_gui_lines_replace_frames(
+    const std::filesystem::path& path,
+    const grading::DirtyLinesInputReport& rep,
+    const grading::DirtyLinesSessionResult& sess) {
+  return write_text_file(path, grading::format_lines_replace_frames_text(rep, sess));
 }
 
 inline std::string validate_ref_vs_targets_fast(const std::optional<std::filesystem::path>& ref_p,

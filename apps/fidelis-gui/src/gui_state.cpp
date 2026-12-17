@@ -50,8 +50,10 @@ void GuiState::add_dropped_files(const std::vector<std::filesystem::path>& files
       } else {
         check_encode_paths.push_back(f);
       }
-    } else {
+    } else if (active_tab == ActiveTab::Band) {
       band_input_paths.push_back(f);
+    } else {
+      lines_input_paths.push_back(f);
     }
     ++added;
   }
@@ -75,7 +77,9 @@ void GuiState::clear_reference_file() {
 }
 
 void GuiState::remove_selected_input() {
-  auto& list = (active_tab == ActiveTab::Check) ? check_encode_paths : band_input_paths;
+  auto& list = (active_tab == ActiveTab::Check) ? check_encode_paths
+             : (active_tab == ActiveTab::Band)  ? band_input_paths
+                                                : lines_input_paths;
   if (list.empty()) return;
   const int idx = std::clamp(selected_input_idx, 0, static_cast<int>(list.size()) - 1);
   list.erase(list.begin() + idx);
@@ -87,9 +91,11 @@ void GuiState::clear_inputs() {
   if (active_tab == ActiveTab::Check) {
     check_source_path.reset();
     check_encode_paths.clear();
-  } else {
+  } else if (active_tab == ActiveTab::Band) {
     band_ref_path.reset();
     band_input_paths.clear();
+  } else {
+    lines_input_paths.clear();
   }
   selected_input_idx = 0;
   refresh_inspector_sources(true);
@@ -114,10 +120,36 @@ void GuiState::cycle_stride() {
 }
 
 void GuiState::adjust_threshold(double delta) {
-  band_threshold_jnd = std::clamp(std::round((band_threshold_jnd + delta) * 20.0) / 20.0, 0.25, 6.0);
+  if (active_tab == ActiveTab::Lines) {
+    lines_threshold_jnd = std::clamp(std::round((lines_threshold_jnd + delta) * 20.0) / 20.0, 0.25, 6.0);
+    frame_dirty = true;
+  } else {
+    band_threshold_jnd = std::clamp(std::round((band_threshold_jnd + delta) * 20.0) / 20.0, 0.25, 6.0);
+  }
+}
+
+void GuiState::toggle_lines_autocrop() {
+  lines_auto_crop = !lines_auto_crop;
+  frame_dirty = true;
+}
+
+void GuiState::cycle_repair_preset() {
+  if (lines_cr_config.preset == grading::EdgeRepairPreset::ContinuityFixer) {
+    lines_cr_config.preset = grading::EdgeRepairPreset::BalanceBorders;
+  } else if (lines_cr_config.preset == grading::EdgeRepairPreset::BalanceBorders) {
+    lines_cr_config.preset = grading::EdgeRepairPreset::FillMargins;
+  } else {
+    lines_cr_config.preset = grading::EdgeRepairPreset::ContinuityFixer;
+  }
 }
 
 void GuiState::toggle_cr_mode() {
+  if (active_tab == ActiveTab::Lines) {
+    lines_cr_config.use_int_mode = !lines_cr_config.use_int_mode;
+    if (lines_cr_config.use_int_mode && lines_cr_config.variable_name == "HasDirtyLines") lines_cr_config.variable_name = "dl";
+    if (!lines_cr_config.use_int_mode && lines_cr_config.variable_name == "dl") lines_cr_config.variable_name = "HasDirtyLines";
+    return;
+  }
   cr_config.use_int_mode = !cr_config.use_int_mode;
   if (cr_config.use_int_mode && cr_config.variable_name == "IsBanded") cr_config.variable_name = "st";
   if (!cr_config.use_int_mode && cr_config.variable_name == "st") cr_config.variable_name = "IsBanded";
@@ -129,6 +161,19 @@ void GuiState::adjust_category_cr_id(size_t cat_idx, int delta) {
 }
 
 void GuiState::adjust_range_cr_id(size_t rep_idx, size_t range_idx, int delta) {
+  if (active_tab == ActiveTab::Lines) {
+    if (!lines_result.has_value() || rep_idx >= lines_result->reports.size()) return;
+    const auto& rep = lines_result->reports[rep_idx];
+    if (range_idx >= rep.dirty_ranges.size()) return;
+    if (lines_range_overrides.size() != lines_result->reports.size()) {
+      lines_range_overrides.resize(lines_result->reports.size());
+    }
+    auto& ovs = lines_range_overrides[rep_idx];
+    if (ovs.size() != rep.dirty_ranges.size()) ovs.resize(rep.dirty_ranges.size());
+    const int cur = effective_range_cr_id(rep_idx, range_idx);
+    ovs[range_idx] = std::clamp(cur + delta, 0, 99);
+    return;
+  }
   if (!band_result.has_value() || rep_idx >= band_result->reports.size()) return;
   const auto& rep = band_result->reports[rep_idx];
   if (range_idx >= rep.banded_ranges.size()) return;
@@ -142,6 +187,16 @@ void GuiState::adjust_range_cr_id(size_t rep_idx, size_t range_idx, int delta) {
 }
 
 int GuiState::effective_range_cr_id(size_t rep_idx, size_t range_idx) const noexcept {
+  if (active_tab == ActiveTab::Lines) {
+    if (!lines_result.has_value() || rep_idx >= lines_result->reports.size()) return 0;
+    const auto& rep = lines_result->reports[rep_idx];
+    if (range_idx >= rep.dirty_ranges.size()) return 0;
+    std::optional<int> ov;
+    if (rep_idx < lines_range_overrides.size() && range_idx < lines_range_overrides[rep_idx].size()) {
+      ov = lines_range_overrides[rep_idx][range_idx];
+    }
+    return grading::resolve_lines_range_slot(rep, range_idx, ov);
+  }
   if (!band_result.has_value() || rep_idx >= band_result->reports.size()) return 0;
   const auto& rep = band_result->reports[rep_idx];
   if (range_idx >= rep.banded_ranges.size()) return 0;
@@ -183,9 +238,14 @@ bool GuiState::start_run() {
       status_message = "Check requires 1 Source file and at least 1 Encode file.";
       return false;
     }
-  } else {
+  } else if (active_tab == ActiveTab::Band) {
     if (band_input_paths.empty()) {
       status_message = "Banding analysis requires at least 1 input video or AviSynth script.";
+      return false;
+    }
+  } else {
+    if (lines_input_paths.empty()) {
+      status_message = "Dirty-lines analysis requires at least 1 input video or AviSynth script.";
       return false;
     }
   }
@@ -200,16 +260,19 @@ bool GuiState::start_run() {
     worker_finished_ = false;
     pending_done_ = pending_total_ = 0;
     pending_fps_ = 0.0;
-    has_pending_check_ = has_pending_band_ = false;
+    has_pending_check_ = has_pending_band_ = has_pending_lines_ = false;
   }
-  status_message = (active_tab == ActiveTab::Check) ? "Running transparency check..." : "Running banding analysis...";
+  status_message = (active_tab == ActiveTab::Check) ? "Running transparency check..."
+                 : (active_tab == ActiveTab::Band)  ? "Running banding analysis..."
+                                                    : "Running dirty-lines analysis...";
 
   const auto crop_opt = parse_crop_opt();
   const auto pref_backend = backend;
   const auto pref_decoder = decoder;
   const int sf = start_frame, mf = max_frames, st = frame_stride;
   const float nits = sdr_white_nits;
-  const double thr = band_threshold_jnd;
+  const double thr = (active_tab == ActiveTab::Lines) ? lines_threshold_jnd : band_threshold_jnd;
+  const bool lac = lines_auto_crop;
 
   if (active_tab == ActiveTab::Check) {
     const auto src_p = *check_source_path;
@@ -235,7 +298,7 @@ bool GuiState::start_run() {
       has_pending_check_ = true;
       worker_finished_ = true;
     });
-  } else {
+  } else if (active_tab == ActiveTab::Band) {
     const auto ref_p = band_ref_path;
     const auto in_ps = band_input_paths;
     worker_thread_ = std::thread([this, ref_p, in_ps, crop_opt, pref_backend, pref_decoder, sf, mf, st, nits, thr]() {
@@ -258,6 +321,31 @@ bool GuiState::start_run() {
       std::lock_guard<std::mutex> lk(worker_mtx_);
       pending_band_res_ = std::move(res);
       has_pending_band_ = true;
+      worker_finished_ = true;
+    });
+  } else {
+    const auto in_ps = lines_input_paths;
+    worker_thread_ = std::thread([this, in_ps, crop_opt, lac, pref_backend, pref_decoder, sf, mf, st, nits, thr]() {
+      grading::DirtyLinesOptions opts;
+      opts.backend = pref_backend;
+      opts.decoder = pref_decoder;
+      opts.auto_crop = lac;
+      opts.manual_crop = crop_opt;
+      opts.start_frame = sf;
+      opts.max_frames = mf;
+      opts.frame_stride = st;
+      opts.sdr_white_nits = nits;
+      opts.range_threshold_jnd = thr;
+      opts.keep_frame_trace = true;
+      opts.cancel_requested = &cancel_flag_;
+      opts.on_progress = [this](int d, int tot, double fps) {
+        std::lock_guard<std::mutex> lk(worker_mtx_);
+        pending_done_ = d; pending_total_ = tot; pending_fps_ = fps;
+      };
+      auto res = grading::analyze_dirty_lines_files(in_ps, opts);
+      std::lock_guard<std::mutex> lk(worker_mtx_);
+      pending_lines_res_ = std::move(res);
+      has_pending_lines_ = true;
       worker_finished_ = true;
     });
   }
@@ -319,6 +407,28 @@ bool GuiState::poll_worker() {
       status_message = "Banding analysis stopped: " + pending_band_res_.error();
     }
     has_pending_band_ = false;
+  } else if (has_pending_lines_) {
+    if (pending_lines_res_.has_value()) {
+      lines_result = std::move(*pending_lines_res_);
+      lines_range_overrides.assign(lines_result->reports.size(), {});
+      for (size_t i = 0; i < lines_result->reports.size(); ++i) {
+        lines_range_overrides[i].resize(lines_result->reports[i].dirty_ranges.size());
+      }
+      selected_report_idx = 0;
+      selected_range_idx = (!lines_result->reports.empty() && !lines_result->reports[0].dirty_ranges.empty()) ? 0 : -1;
+      range_scroll_offset = 0;
+      status_message = std::format("Dirty-lines analysis complete ({} frames, {})",
+                                   lines_result->total_frames_evaluated, lines_result->compute_backend);
+      refresh_inspector_sources(false);
+      if (selected_range_idx == 0) {
+        seek_frame(lines_result->reports[0].dirty_ranges[0].start_frame);
+      } else {
+        seek_frame(0);
+      }
+    } else {
+      status_message = "Dirty-lines analysis stopped: " + pending_lines_res_.error();
+    }
+    has_pending_lines_ = false;
   }
   return true;
 }

@@ -226,5 +226,56 @@ FIDELIS_TEST(gui_state_precheck_category_cr_mapping_overrides_and_async_runs) {
   REQUIRE(st.input_validation_error.find("duration mismatch") != std::string::npos);
   REQUIRE(!st.start_run());
 
+  // Dirty Lines tab async run, preset cycling, live EdgeStrips probe, and all 6 exports
+  const fs::path dirty_p = dir / "dirty_lines.y4m";
+  {
+    std::ofstream ofs(dirty_p, std::ios::binary);
+    ofs << "YUV4MPEG2 W320 H180 F24:1 Ip A1:1 C420mpeg2\n";
+    std::vector<uint8_t> y(320 * 180), uv(160 * 90, 128);
+    for (int f = 0; f < 16; ++f) {
+      ofs << "FRAME\n";
+      for (int row = 0; row < 180; ++row) {
+        const bool matte = (row < 24 || row >= 156);
+        for (int col = 0; col < 320; ++col) {
+          float yv = matte ? 16.0f : (115.0f + 45.0f * static_cast<float>(col) / 320.0f);
+          if (!matte && f >= 4 && f <= 11 && (row == 24 || row == 155)) yv = 60.0f;
+          y[static_cast<size_t>(row * 320 + col)] = static_cast<uint8_t>(std::clamp(std::lround(yv), 16L, 235L));
+        }
+      }
+      ofs.write(reinterpret_cast<const char*>(y.data()), static_cast<std::streamsize>(y.size()));
+      ofs.write(reinterpret_cast<const char*>(uv.data()), static_cast<std::streamsize>(uv.size()));
+      ofs.write(reinterpret_cast<const char*>(uv.data()), static_cast<std::streamsize>(uv.size()));
+    }
+  }
+  st.active_tab = ActiveTab::Lines;
+  st.view_mode = InspectorViewMode::EdgeStrips;
+  st.add_dropped_files({dirty_p});
+  REQUIRE(st.total_frames == 16);
+  st.seek_frame(6);
+  REQUIRE(st.rendered.has_live_lines);
+  REQUIRE(st.rendered.live_lines_info.active_crop.y == 24);
+  st.update_hover_probe(160, 24);
+  REQUIRE(st.hover_probe.valid && st.hover_probe.edge_side == 1 && st.hover_probe.edge_depth == 0);
+
+  REQUIRE(st.start_run());
+  st.wait_for_worker();
+  REQUIRE(st.lines_result.has_value());
+  REQUIRE(st.lines_result->reports.size() == 1);
+  REQUIRE(!st.lines_result->reports[0].dirty_ranges.empty());
+  REQUIRE(st.default_log_filename() == "dirty_lines_fidelis_lines.log");
+  REQUIRE(st.build_avisynth_snippet("dl.txt").find("ContinuityFixer(") != std::string::npos);
+  st.cycle_repair_preset();
+  REQUIRE(st.build_avisynth_snippet("dl.txt").find("BalanceBorders(") != std::string::npos);
+  st.cycle_repair_preset();
+  REQUIRE(st.build_avisynth_snippet("dl.txt").find("FillMargins(") != std::string::npos);
+  st.adjust_range_cr_id(0, 0, 1);
+  REQUIRE(st.effective_range_cr_id(0, 0) == 2);
+  REQUIRE(st.export_conditional_reader(dir / "dl_cr.txt").has_value());
+  REQUIRE(read_all_text(dir / "dl_cr.txt").find("R 4 11 2\n") != std::string::npos);
+  REQUIRE(st.export_replace_frames(dir / "dl_rng.txt").has_value());
+  REQUIRE(st.export_log(dir / st.default_log_filename()).has_value());
+  REQUIRE(st.export_json(dir / "dl.json").has_value());
+  REQUIRE(st.export_trace_csv(dir / "dl.csv").has_value());
+
   fs::remove_all(dir);
 }

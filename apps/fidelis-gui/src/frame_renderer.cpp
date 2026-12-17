@@ -197,9 +197,22 @@ void render_frame_bgra(
   }
 
   if (opts.mode == InspectorViewMode::NormalSdr ||
+      opts.mode == InspectorViewMode::EdgeStrips ||
       (opts.mode == InspectorViewMode::AbCompare && !opts.ab_split_wipe)) {
     const bool pick_src = (opts.mode == InspectorViewMode::AbCompare && opts.ab_show_source && has_valid_ref);
     linear_rgb_to_bgra(pick_src ? ref_rgb : target_rgb, out.bgra);
+    out.has_live_lines = false;
+    if (opts.compute_lines_info || opts.mode == InspectorViewMode::EdgeStrips) {
+      metrics::DirtyLinesConfig dcfg;
+      dcfg.peak_nits = opts.sdr_white_nits;
+      dcfg.transfer = target_meta.transfer;
+      dcfg.range_threshold_jnd = opts.lines_threshold_jnd;
+      dcfg.auto_crop = opts.lines_auto_crop;
+      dcfg.manual_crop = opts.lines_manual_crop;
+      metrics::DirtyLinesScratch dsc;
+      out.live_lines_info = metrics::analyze_single_frame_dirty_lines(target_rgb, dcfg, dsc);
+      out.has_live_lines = true;
+    }
     return;
   }
 
@@ -288,6 +301,23 @@ PixelProbeInfo probe_frame_pixel(
     const int tx = std::min(x / 16, rendered.tiles_x - 1);
     const int ty = std::min(y / 16, rendered.tiles_y - 1);
     info.tile_jnd = rendered.tile_jnd[static_cast<size_t>(ty * rendered.tiles_x + tx)];
+  }
+  if (rendered.has_live_lines) {
+    const auto& cr = rendered.live_lines_info.active_crop;
+    if (x >= cr.x && x < cr.x + cr.width && y >= cr.y && y < cr.y + cr.height) {
+      const int dl = x - cr.x;
+      const int dt = y - cr.y;
+      const int dr = (cr.x + cr.width - 1) - x;
+      const int db = (cr.y + cr.height - 1) - y;
+      const int ds[4] = {dl, dt, dr, db};
+      int best_e = 0;
+      for (int e = 1; e < 4; ++e) if (ds[e] < ds[best_e]) best_e = e;
+      if (ds[best_e] < 12) {
+        info.edge_side = best_e;
+        info.edge_depth = ds[best_e];
+        info.edge_delta_jnd = (ds[best_e] < 4) ? rendered.live_lines_info.edge_row_jnd[best_e][ds[best_e]] : 0.0f;
+      }
+    }
   }
   return info;
 }
