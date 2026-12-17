@@ -7,6 +7,7 @@ Command-line usage, options, pre-flight checks, and exit codes for `fidelis`.
 ```powershell
 fidelis check  <source> <enc1> [enc2 ...] [options]
 fidelis band   <input1> [input2 ...] [options]
+fidelis lines  <input1> [input2 ...] [options]
 fidelis info   <input>  [--decoder auto|avs|ffmpeg|y4m]
 fidelis gui    [file1 file2 ...]
 fidelis update [--check]
@@ -60,6 +61,32 @@ In addition to all common options (`--json`, `--log` defaulting to `<anchor>_fid
 | `--ranges <file\|dir>` | off | Write detected `[start_frame end_frame]` ranges with severity/timestamp/diagnosis comments (directly compatible with AviSynth `ReplaceFramesSimple`). When `<dir>` is a directory (or multiple inputs with a directory path), writes `<stem>_fidelis_ranges.txt` per input. |
 | `--conditionalreader [file\|dir]` | off | Write built-in AviSynth+ `ConditionalReader` boolean file(s) (`Type Bool` / `Default False` / `R <start> <end> True` or `<frame> True`) for `ConditionalFilter` selective debanding. Omitting the path writes `<stem>_fidelis_conditionalreader.txt` in each input's directory; passing a directory writes one file per input inside `<dir>`. Alias: `--conditional-reader`. |
 | `--trace <file.csv>` | off | Write per-frame banding timeline CSV (and include `frame_trace[]` in `--json` when both flags are used). |
+
+---
+
+## `fidelis lines` Options
+
+Detects `1–4 px` dirty border lines (dimmed soft-matte falloff, bright ringing overshoot, 4:2:0 chroma bleed, and dead/half-blanked scanlines) along all four active edges (`Left`, `Top`, `Right`, `Bottom`) and generates AviSynth+ repair scripts. Aliases: `fidelis borders`, `fidelis dirty-lines`.
+
+```powershell
+# Inspect an uncropped Blu-ray MKV (auto-detects mod2 Crop + dirty lines inside bars)
+fidelis lines source.mkv --conditionalreader --ranges ranges.txt --log --json lines.json
+
+# Verify a ContinuityFixer / BalanceBorders repair script against the raw source
+fidelis lines raw.avs fixed.avs --no-autocrop --preset balance --trace lines_trace.csv
+```
+
+In addition to common options (`--json`, `--log` defaulting to `<stem>_fidelis_lines.log`, `--backend`, `--decoder`, `--start`, `--frames`, `--every`, `--threads`, `--crop`, `--nits`, `--no-progress`), `fidelis lines` accepts:
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `--threshold <jnd>` | `1.00` | Border discontinuity threshold in JND units for dirty-line range segmentation. |
+| `--no-autocrop` | off | Inspect outer frame edges directly without per-shot letterbox/pillarbox bar detection. |
+| `--preset <continuity\|balance\|fillmargins>` | `continuity` | AviSynth+ repair filter preset (`ContinuityFixer`, `BalanceBorders`, or `FillMargins`) used in reports, JSON `repair_slots[]`, and `.avs` usage snippets. Dead scanlines automatically use `FillMargins`. |
+| `--ranges <file\|dir>` | off | Write AviSynth `ReplaceFramesSimple`-compatible `<start> <end>` ranges with edge-depth and severity metadata comments. |
+| `--conditionalreader [file\|dir]` | off | Write multi-slot AviSynth+ `ConditionalReader` file(s) (`Type int` / `Default 0`, grouping unique `(L, T, R, B)` edge profiles into `ConditionalSelect` slots `1..K`). Defaults to `<stem>_fidelis_lines_conditionalreader.txt`. |
+| `--cr-bool` | off | Emit single-filter `Type Bool` / `Default False` entries for `--conditionalreader`. |
+| `--trace <file.csv>` | off | Write per-frame border depth, JND severity, and active crop CSV trace. |
 
 ---
 

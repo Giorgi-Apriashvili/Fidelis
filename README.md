@@ -55,10 +55,11 @@ fidelis update
   3. **Blu-ray 35mm `GrainTextureAnalyzer`**: Built for **grainy old 35mm Blu-ray film transfers** and **clean modern digital movies**. Evaluates 3-band Difference-of-Gaussians granularity retention, dark-shadow (`< 8%` linear luma) grain retention, `P5` worst-tile **bald-patch / SAO smearing** detection, consecutive-frame **sticky/frozen wallpaper grain** detection, and **anti-oversharpening** cheat penalties.
   4. **`ButteraugliAnalyzer` Localized Peak Guardrail**: Detects localized `16×16` worst-case defects (ruined credits/subtitles, localized macroblocking) hidden by full-frame averages.
   5. **Spatio-Chromatic & Temporal `BandingAnalyzer` (`fidelis band` + `fidelis check`)**: ITU-R BT.1886 Annex 1 physical-nit Barten CSF JND modeling across achromatic luma and mesopic `RG`/`BY` chroma channels, raw unblurred `4x4` cell bald-plateau topology (separating grain/dither directly at the pixel level), 4-direction 3-ribbon (`20x4 px`) edge-blocked staircase marching up to `192 px`, and shot-cut-aware GOP contour flicker detection. Runs standalone (blind 1-to-N or `--ref` differential) with frame-range exports for AviSynth `ReplaceFramesSimple` (`--ranges`) and built-in AviSynth+ `ConditionalReader` (`--conditionalreader`), and flags encoder-introduced banding inside `fidelis check`.
+  6. **Spatio-Temporal `DirtyLinesAnalyzer` (`fidelis lines` / `fidelis borders`)**: Detects `1–4 px` dirty border rows/columns (dimmed soft-matte falloff, bright scaler overshoot/ringing halos, 4:2:0 chroma fringe, and dead/half-blanked scanlines) with per-shot letterbox/pillarbox `mod2` active crop detection (supporting variable-aspect IMAX switches), OLS 8-bit ramp protection, interior control-row specificity, and bidirectional within-shot temporal pinning. Generates global or multi-slot `ConditionalSelect` + `ConditionalReader` AviSynth+ repair scripts for `ContinuityFixer`, `BalanceBorders`, and `FillMargins`.
 - **Native Windows Desktop Workstation (`fidelis-gui.exe` / `fidelis gui`)**:
-  - 100% native Win32 + Direct2D / DirectWrite dark workstation UI (zero external GUI libraries, Per-Monitor DPI v2) with `Transparency Check` and `Banding & Deband Builder` tabs.
-  - Pre-check and post-check **Banding Category -> `ConditionalReader` (`Type int` / `Default 0`) slot mapper** (`Dark shadow luma`, `Midtone / sky luma`, `4:2:0 chroma`, `Temporal flicker`, `Subtle contouring` -> customizable `0, 1, 2, 3...` IDs + per-range overrides + clipboard `ConditionalSelect` `.avs` snippet generator).
-  - Built-in hardware-accelerated **Frame Inspector** supporting `Normal SDR`, `1:1 Source/Encode A-B` flicker toggle & split wipe, native high-bit-depth AviSynth+ `Histogram("luma")` 16x contour amplification, and `16x16` Banding JND / Error Heatmap with live pixel `(x, y) | YCbCr | cd/m² | Tile JND` readout.
+  - 100% native Win32 + Direct2D / DirectWrite dark workstation UI (zero external GUI libraries, Per-Monitor DPI v2) with `Transparency Check`, `Banding & Deband Builder`, and `Dirty Lines` tabs.
+  - Pre-check and post-check **Banding Category -> `ConditionalReader` (`Type int` / `Default 0`) slot mapper** (`Dark shadow luma`, `Midtone / sky luma`, `4:2:0 chroma`, `Temporal flicker`, `Subtle contouring` -> customizable `0, 1, 2, 3...` IDs + per-range overrides + clipboard `ConditionalSelect` `.avs` snippet generator), plus deduplicated `(L, T, R, B)` dirty-line repair slot mapping and filter preset switching (`ContinuityFixer` / `BalanceBorders` / `FillMargins`).
+  - Built-in hardware-accelerated **Frame Inspector** supporting `Normal SDR`, `1:1 Source/Encode A-B` flicker toggle & split wipe, native high-bit-depth AviSynth+ `Histogram("luma")` 16x contour amplification, `16x16` Banding JND / Error Heatmap, and **`5: Edge Strips`** (simultaneous magnified nearest-neighbor `0..11 px` Top/Bottom/Left/Right border strips with pixel rulers and live edge `ΔJND` cursor probe).
 - **Native AviSynth+ 3.7 (`.avs`) & Frame-Exact Container Support**:
   - Dynamically loads `avisynth.dll` (`C` ABI) directly, reading 8/10/12/14/16-bit planar YUV/RGB and AviSynth+ v8+ ITU-T H.273 frame properties (`_Matrix`, `_Transfer`, `_Primaries`, `_ColorRange`).
   - Opens `.mkv`/`.mp4` via `FFVideoSource` (`FFMS2`, reusing/caching `.ffindex` with automatic in-memory fallback on read-only paths), falling back to `L-SMASH` / `BestSource` (`cachemode=0`), `FFmpeg Stream`, and native `.y4m`.
@@ -148,6 +149,12 @@ fidelis band source.avs --ranges ranges.txt --conditionalreader --log --json ban
 # Isolate encoder-introduced banding against a source with per-frame CSV trace
 fidelis band enc1.mkv enc2.mkv --ref source.avs --ranges intro_ranges/ --trace trace.csv
 
+# Detect 1-4 px dirty border lines (auto-detecting letterbox Crop) and export ContinuityFixer / ConditionalReader ranges
+fidelis lines source.mkv --conditionalreader --ranges lines_ranges.txt --log --json lines.json
+
+# Verify a ContinuityFixer / BalanceBorders repair script on pre-cropped input
+fidelis lines raw.avs fixed.avs --no-autocrop --preset balance
+
 # Inspect metadata, color properties, and detected film grain regime
 fidelis info source.avs
 
@@ -175,12 +182,12 @@ libs/
 ├── fidelis-core/     # 64-byte SIMD PlanarFrame, zero-copy CropRect subviews, VideoMetadata
 ├── fidelis-color/    # AVX2 YUV->Linear RGB (SDR + PQ/HLG hooks), XYB opsin, D65 DKL nits
 ├── fidelis-io/       # Dynamic AviSynth+ C-API loader, Y4M/FFmpeg readers, preflight auto-crop/sync
-├── fidelis-metrics/  # GaussianPyramid, Ssimulacra2, GrainTexture, Cvvdp (JOD), Butteraugli, Banding
+├── fidelis-metrics/  # GaussianPyramid, Ssimulacra2, GrainTexture, Cvvdp (JOD), Butteraugli, Banding, DirtyLines
 ├── fidelis-compute/  # Headless Vulkan 1.3 compute engine + embedded SPIR-V shaders
-└── fidelis-grading/  # 1-to-N single-pass pipeline, 0-100 calibration, worst-scene & banding diagnosis
+└── fidelis-grading/  # 1-to-N single-pass pipeline, 0-100 calibration, worst-scene, banding & dirty-line diagnosis
 apps/
-├── fidelis-cli/      # Terminal CLI (`fidelis check` / `band` / `info` / `gui` / `update`) + JSON, log, ranges & CSV exporters
-└── fidelis-gui/      # Native Win32 + Direct2D / DirectWrite desktop workstation (`fidelis-gui.exe`) + Frame Inspector
+├── fidelis-cli/      # Terminal CLI (`fidelis check` / `band` / `lines` / `info` / `gui` / `update`) + JSON, log, ranges & CSV exporters
+└── fidelis-gui/      # Native Win32 + Direct2D / DirectWrite desktop workstation (`fidelis-gui.exe`) + Frame Inspector & Edge Strips
 tests/                # Parallel unit, Vulkan GPU parity, live AviSynth+, headless Direct2D GUI, and CLI E2E suites
 ```
 

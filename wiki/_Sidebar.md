@@ -3,6 +3,7 @@
 ### `fidelis` CLI
 - [Fidelis Check: Metrics & Scaling](Fidelis-Check-Metrics-and-Scaling)
 - [Fidelis Band: Detection & Scaling](Fidelis-Band-Detection-and-Scaling)
+- [Fidelis Dirty Lines: Detection & Repair](Fidelis-Dirty-Lines-Detection-and-Repair)
 - [CLI Reference & Workflows](CLI-Reference-and-Workflows)
 
 ### `fidelis-gui` Workstation

@@ -51,11 +51,16 @@ Technical reference for `fidelis-gui.exe`, the native Windows Direct2D / DirectW
   - `Type Bool` / `Default False` exports `R <start> <end> True` for single-filter `ConditionalFilter(last, debanded, last, "IsBanded")`.
 - **Exports**: `Save ConditionalReader`, `Copy .avs Snippet` (copies a ready-to-paste `ConditionalSelect` / `ConditionalFilter` + `ConditionalReader` block to the Windows clipboard), `Save ReplaceFrames` (`ReplaceFramesSimple`), `Save Log`, `Save JSON`, and `Save CSV`.
 
+### 3. Dirty Lines
+- Accepts 1..N videos or AviSynth+ scripts (for example, an uncropped Blu-ray `.mkv`, a pre-cropped `source.avs`, or `raw.avs` alongside `fixed.avs` to verify repairs).
+- Controls on the left rail include `Active Borders` (`Auto-detect bars` vs `Outer frame`), `Threshold (JND)`, `Repair Preset` (`ContinuityFixer`, `BalanceBorders`, `FillMargins`), `ConditionalReader` mode (`Type int (Select)` vs `Type Bool (Filter)`), variable name (`dl`), and live deduplicated `Slot 1..K -> (L, T, R, B)` profile previews.
+- Displays ranked Border Cleanliness scores (`0–100`), detected active crop, global-vs-selective repair summary, a scrubbable dirty-line timeline, clickable `Detected Dirty-Line Ranges` with per-range `CR ID [-][+]` overrides, and `Save ConditionalReader`, `Copy .avs Fix`, `Save ReplaceFrames`, `Save Log`, `Save JSON`, and `Save CSV` exports.
+
 ---
 
 ## Built-In Frame Inspector
 
-Clicking any input, ranked encode, `Worst Scene Window`, or `Detected Banded Range` opens that frame in the hardware-accelerated Direct2D Frame Inspector.
+Clicking any input, ranked encode, `Worst Scene Window`, or detected range opens that frame in the hardware-accelerated Direct2D Frame Inspector.
 
 ### Viewing Modes
 
@@ -65,6 +70,7 @@ Clicking any input, ranked encode, `Worst Scene Window`, or `Detected Banded Ran
 | `2` | **A/B Compare** | Instant 1:1 `Source` <-> `Encode` comparison (auto-cropped when source is letterboxed). Press `Space` to toggle A/B or `W` for a draggable split-screen wipe. |
 | `3` | **`Histogram("luma")`** | Native high-bit-depth AviSynth+ `Histogram("luma")` contour amplifier (`16x` folded triangle-wave luminance amplification) exposing subtle `1-LSB` shadow and sky banding terraces. |
 | `4` | **JND Heatmap** | Overlays the `16x16` Barten-CSF Banding JND grid (or localized RGB distortion in `Check` mode) over dimmed luma (`< 0.45 JND` transparent, `0.45–1.0` teal, `1.0–2.2` amber, `>= 2.2` magenta). |
+| `5` | **Edge Strips** | Simultaneously renders magnified, nearest-neighbor `0..11 px` border strips for **TOP**, **BOTTOM**, **LEFT** (rotated 90°), and **RIGHT** (rotated 90°) active borders in one stacked view with `d = 0..11` pixel rulers, color-coded dirty-row markers, active-crop banner, and live cursor `(x, y) | YCbCr | cd/m² | Edge d (ΔJND)` readout. |
 
 ### Cursor Readout & Navigation Shortcuts
 Hovering over the viewport displays `(x, y) | YCbCr / RGB (native bit depth) | Display Luminance (cd/m²) | Tile JND`. At `>= 100%` zoom, the viewport automatically switches to nearest-neighbor pixel sampling so individual grain/dither pixels and quantization boundaries stay unblurred.
