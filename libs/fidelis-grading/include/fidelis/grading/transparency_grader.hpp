@@ -5,6 +5,7 @@
 #include "fidelis/metrics/banding.hpp"
 #include "fidelis/metrics/grain_texture.hpp"
 
+#include <atomic>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -48,6 +49,17 @@ struct WorstSceneWindow {
   std::string diagnosis;
 };
 
+struct CheckFrameTrace {
+  int frame_idx = 0;
+  double timestamp_sec = 0.0;
+  double composite_score = 100.0;
+  double cvvdp_jod = 10.0;
+  double ssimulacra2 = 100.0;
+  double grain_fidelity = 100.0;
+  double butteraugli_peak = 0.0;
+  double banding_intro_jnd = 0.0;
+};
+
 struct EncodeReport {
   std::string encode_path;
   double transparency_score = 100.0;
@@ -75,6 +87,7 @@ struct EncodeReport {
   metrics::GrainRegime detected_regime = metrics::GrainRegime::CleanDigital;
   std::vector<metrics::BandedRange> banded_ranges;
   std::vector<WorstSceneWindow> worst_windows;
+  std::vector<CheckFrameTrace> frame_trace;
   std::vector<std::string> warnings;
 };
 
@@ -87,6 +100,8 @@ struct GradeOptions {
   int frame_stride = 1;
   int num_threads = 0;  // 0 = auto (all hardware threads)
   float sdr_white_nits = 100.0f;
+  bool keep_frame_trace = false;
+  const std::atomic<bool>* cancel_requested = nullptr;
   std::function<void(int done, int total, double fps)> on_progress;
 };
 

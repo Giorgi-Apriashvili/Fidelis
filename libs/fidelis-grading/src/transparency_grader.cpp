@@ -484,6 +484,9 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
   int total_prev = 0;
 
   while (raw_bufs[cur_buf].count > 0 || !raw_bufs[cur_buf].error.empty()) {
+    if (opts.cancel_requested && opts.cancel_requested->load(std::memory_order_relaxed)) {
+      return std::unexpected("Operation cancelled by user");
+    }
     if (!raw_bufs[cur_buf].error.empty()) return std::unexpected(raw_bufs[cur_buf].error);
     auto& raw = raw_bufs[cur_buf];
     const int count = raw.count;
@@ -716,6 +719,13 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
     rep.banding_intro_jnd = 0.50 * (sum_bintro * inv_n) + 0.50 * percentile(v_bintro, 0.95);
     rep.banding_score = metrics::map_banding_score(rep.banding_intro_jnd);
     rep.banded_ranges = metrics::segment_banded_ranges(f_idxs, f_bands, fps, 1.0, true);
+    if (opts.keep_frame_trace) {
+      rep.frame_trace.reserve(n);
+      for (const auto& s : rt.samples) {
+        rep.frame_trace.push_back({s.frame_idx, s.frame_idx / fps, s.composite, s.cvvdp_jod,
+                                   s.ssimu2, s.grain, s.b_peak, s.band.introduced_jnd});
+      }
+    }
 
     std::vector<double> win_scores;
     std::vector<WorstSceneWindow> all_wins;
@@ -760,6 +770,29 @@ std::expected<GradeSessionResult, std::string> grade_encode_files(
     const std::filesystem::path& source_path,
     const std::vector<std::filesystem::path>& encode_paths,
     const GradeOptions& opts) {
+  // Fast container duration/fps pre-check before triggering container indexing on multi-GB MKVs
+  std::error_code ec;
+  const bool big_src = (!ec && std::filesystem::file_size(source_path, ec) > (64ULL << 20));
+  if (big_src) {
+    if (auto sm = io::probe_video_metadata_fast(source_path, opts.decoder); sm.has_value() && sm->num_frames > 0) {
+      const double s_sec = sm->num_frames / std::max(1e-3, sm->fps());
+      for (const auto& ep : encode_paths) {
+        if (auto em = io::probe_video_metadata_fast(ep, opts.decoder); em.has_value() && em->num_frames > 0) {
+          const double e_sec = em->num_frames / std::max(1e-3, em->fps());
+          if (std::fabs(sm->fps() - em->fps()) > 0.15) {
+            return std::unexpected(std::format("Frame rate mismatch: source {:.3f} fps vs [{}] {:.3f} fps",
+                                               sm->fps(), ep.filename().string(), em->fps()));
+          }
+          if (std::fabs(s_sec - e_sec) > 0.50) {
+            return std::unexpected(std::format(
+                "Clip duration mismatch: source has {} frames ({:.1f}s) vs [{}] has {} frames ({:.1f}s); cannot compare clips of different lengths",
+                sm->num_frames, s_sec, ep.filename().string(), em->num_frames, e_sec));
+          }
+        }
+      }
+    }
+  }
+
   auto src = io::open_video_source(source_path, opts.decoder);
   if (!src.has_value()) return std::unexpected("Source open failed: " + src.error());
 

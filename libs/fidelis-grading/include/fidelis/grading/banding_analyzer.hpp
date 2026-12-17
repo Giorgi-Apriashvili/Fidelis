@@ -5,6 +5,7 @@
 #include "fidelis/io/video_source.hpp"
 #include "fidelis/metrics/banding.hpp"
 
+#include <atomic>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -26,6 +27,7 @@ struct BandingOptions {
   float sdr_white_nits = 100.0f;
   double range_threshold_jnd = 1.0;
   bool keep_frame_trace = false;
+  const std::atomic<bool>* cancel_requested = nullptr;
   std::function<void(int done, int total, double fps)> on_progress;
 };
 

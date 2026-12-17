@@ -65,6 +65,26 @@ struct BandingFrameResult {
   bool is_scene_cut = false;
 };
 
+enum class BandingCategory : uint8_t {
+  DarkShadowLuma = 0,
+  MidtoneSkyLuma = 1,
+  ChromaGradient = 2,
+  TemporalFlicker = 3,
+  SubtleContouring = 4,
+  Count = 5
+};
+
+[[nodiscard]] inline const char* banding_category_name(BandingCategory c) noexcept {
+  switch (c) {
+    case BandingCategory::DarkShadowLuma: return "Dark shadow luma banding";
+    case BandingCategory::MidtoneSkyLuma: return "Midtone / sky luma gradient banding";
+    case BandingCategory::ChromaGradient: return "4:2:0 chroma gradient banding";
+    case BandingCategory::TemporalFlicker: return "Temporal contour flicker / GOP pumping";
+    case BandingCategory::SubtleContouring: return "Subtle localized false contouring";
+    default: return "Clean gradient";
+  }
+}
+
 struct BandedRange {
   int start_frame = 0;
   int end_frame = 0;
@@ -76,6 +96,12 @@ struct BandedRange {
   double range_score = 100.0;
   double banded_area_pct = 0.0;
   bool from_source = false;
+  BandingCategory category = BandingCategory::SubtleContouring;
+  double mean_luma_jnd = 0.0;
+  double mean_shadow_jnd = 0.0;
+  double mean_mid_high_jnd = 0.0;
+  double mean_chroma_jnd = 0.0;
+  double mean_flicker_jnd = 0.0;
   std::string diagnosis;
 };
 
@@ -140,6 +166,11 @@ void compute_banding_tiles_cpu(const color::Image3F& linear_rgb,
 
 [[nodiscard]] double map_banding_score(double severity_jnd) noexcept;
 [[nodiscard]] BandingTier classify_banding_tier(double banding_score) noexcept;
+
+[[nodiscard]] BandingCategory classify_banding_segment(
+    const std::vector<BandingFrameResult>& frames,
+    size_t lo,
+    size_t hi) noexcept;
 
 [[nodiscard]] std::string diagnose_banding_segment(
     const std::vector<BandingFrameResult>& frames,

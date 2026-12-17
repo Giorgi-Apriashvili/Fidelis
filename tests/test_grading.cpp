@@ -1,6 +1,11 @@
 #include "fidelis/grading/banding_analyzer.hpp"
+#include "fidelis/grading/conditional_reader_export.hpp"
 #include "fidelis/grading/transparency_grader.hpp"
 #include "fidelis_test.hpp"
+
+#include <atomic>
+#include <filesystem>
+#include <fstream>
 
 #include <algorithm>
 #include <chrono>
@@ -388,13 +393,87 @@ FIDELIS_TEST(banding_analyzer_and_grader_banding_integration) {
   REQUIRE(bref_diff->reports[0].banded_ranges[0].end_frame == 9);
 
   // 3. TransparencyGrader integration catches encoder-introduced banding on GPU and CPU
-  GradeOptions go_gpu; go_gpu.backend = ComputeBackendPref::Auto;
+  GradeOptions go_gpu; go_gpu.backend = ComputeBackendPref::Auto; go_gpu.keep_frame_trace = true;
   GradeOptions go_cpu; go_cpu.backend = ComputeBackendPref::Cpu;
   auto gg = grade_encodes(clean_src, ref_in, go_gpu);
   auto gc = grade_encodes(clean_src, ref_in, go_cpu);
   REQUIRE(gg.has_value() && gc.has_value());
   REQUIRE(gg->reports[0].banding_intro_jnd > 1.5);
   REQUIRE(!gg->reports[0].banded_ranges.empty());
+  REQUIRE(gg->reports[0].frame_trace.size() == 14);
   REQUIRE_NEAR(gg->reports[0].banding_intro_jnd, gc->reports[0].banding_intro_jnd, 0.08);
   REQUIRE_NEAR(gg->reports[0].transparency_score, gc->reports[0].transparency_score, 0.25);
+
+  // 4. Cancellation hook aborts both grade_encodes and analyze_banding cleanly
+  std::atomic<bool> cancelled{true};
+  GradeOptions go_cancel; go_cancel.cancel_requested = &cancelled;
+  BandingOptions bo_cancel; bo_cancel.cancel_requested = &cancelled;
+  auto r_gc = grade_encodes(clean_src, ref_in, go_cancel);
+  auto r_bc = analyze_banding(nullptr, "", ins, bo_cancel);
+  REQUIRE(!r_gc.has_value() && r_gc.error().find("cancelled") != std::string::npos);
+  REQUIRE(!r_bc.has_value() && r_bc.error().find("cancelled") != std::string::npos);
+
+  // 5. ConditionalReader Type int category mapping, overrides, skip=0, and live AviSynth+ ConditionalSelect
+  BandingSessionResult mock_sess;
+  mock_sess.range_threshold_jnd = 1.0;
+  BandingInputReport mock_rep;
+  mock_rep.input_path = "movie.avs";
+  fidelis::metrics::BandedRange r_dark;
+  r_dark.start_frame = 2; r_dark.end_frame = 5; r_dark.category = fidelis::metrics::BandingCategory::DarkShadowLuma;
+  r_dark.mean_severity_jnd = 2.1; r_dark.peak_severity_jnd = 2.6; r_dark.diagnosis = "Dark shadow luma banding";
+  fidelis::metrics::BandedRange r_sky;
+  r_sky.start_frame = 8; r_sky.end_frame = 11; r_sky.category = fidelis::metrics::BandingCategory::MidtoneSkyLuma;
+  r_sky.mean_severity_jnd = 1.8; r_sky.peak_severity_jnd = 2.2; r_sky.diagnosis = "Midtone / sky luma gradient banding";
+  fidelis::metrics::BandedRange r_skip;
+  r_skip.start_frame = 13; r_skip.end_frame = 13; r_skip.category = fidelis::metrics::BandingCategory::SubtleContouring;
+  r_skip.mean_severity_jnd = 1.1; r_skip.peak_severity_jnd = 1.1; r_skip.diagnosis = "Subtle localized false contouring";
+  mock_rep.banded_ranges = {r_dark, r_sky, r_skip};
+
+  ConditionalReaderConfig cr_cfg;
+  cr_cfg.use_int_mode = true;
+  cr_cfg.variable_name = "st";
+  cr_cfg.category_ids = {1, 2, 3, 1, 0};  // SubtleContouring = 0 (skip)
+  const std::string cr_text = format_conditional_reader_text(mock_rep, mock_sess, cr_cfg, "filter.txt",
+                                                             {std::nullopt, std::nullopt, std::nullopt});
+  REQUIRE(cr_text.find("Type int\nDefault 0\n") != std::string::npos);
+  REQUIRE(cr_text.find("R 2 5 1\n") != std::string::npos);
+  REQUIRE(cr_text.find("R 8 11 2\n") != std::string::npos);
+  REQUIRE(cr_text.find("13 ") == std::string::npos);
+
+  const std::string cr_ov = format_conditional_reader_text(mock_rep, mock_sess, cr_cfg, "filter.txt",
+                                                           {std::nullopt, 3, 2});
+  REQUIRE(cr_ov.find("R 8 11 3\n") != std::string::npos);
+  REQUIRE(cr_ov.find("13 2\n") != std::string::npos);
+
+  if (fidelis::io::is_avisynth_available()) {
+    const auto orig_cwd = std::filesystem::current_path();
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "fidelis_cr_select_test";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    const auto cr_path = tmp_dir / "filter.txt";
+    const auto avs_path = tmp_dir / "select_test.avs";
+    {
+      std::ofstream ofs(cr_path);
+      ofs << cr_text;
+    }
+    {
+      std::ofstream ofs(avs_path);
+      ofs << "BlankClip(length=16, width=64, height=64, pixel_type=\"YUV420P8\", color_yuv=$208080)\n"
+          << "db_dark  = BlankClip(length=16, width=64, height=64, pixel_type=\"YUV420P8\", color_yuv=$708080)\n"
+          << "db_light = BlankClip(length=16, width=64, height=64, pixel_type=\"YUV420P8\", color_yuv=$D08080)\n"
+          << "ConditionalSelect(\"st\", last, db_dark, db_light)\n"
+          << "ConditionalReader(\"" << cr_path.generic_string() << "\", \"st\")\n";
+    }
+    auto avs = fidelis::io::open_avs_script(avs_path);
+    REQUIRE(avs.has_value());
+    PlanarFrame fr;
+    REQUIRE((*avs)->read_frame(0, fr).has_value() && fr.data(0)[0] == 0x20);
+    REQUIRE((*avs)->read_frame(3, fr).has_value() && fr.data(0)[0] == 0x70);
+    REQUIRE((*avs)->read_frame(6, fr).has_value() && fr.data(0)[0] == 0x20);
+    REQUIRE((*avs)->read_frame(9, fr).has_value() && fr.data(0)[0] == 0xD0);
+    REQUIRE((*avs)->read_frame(13, fr).has_value() && fr.data(0)[0] == 0x20);
+    avs->reset();
+    std::filesystem::current_path(orig_cwd);
+    std::filesystem::remove_all(tmp_dir);
+  }
 }

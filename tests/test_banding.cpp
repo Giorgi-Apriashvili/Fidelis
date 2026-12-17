@@ -133,6 +133,10 @@ FIDELIS_TEST(dark_shadow_and_pure_chroma_banding_diagnosis) {
   std::vector<metrics::BandingFrameResult> sh_vec{r_sh, r_sh, r_sh};
   auto sh_diag = metrics::diagnose_banding_segment(sh_vec, 0, sh_vec.size(), false);
   REQUIRE(sh_diag.find("Dark shadow") != std::string::npos);
+  auto sh_ranges = metrics::segment_banded_ranges({0, 1, 2}, sh_vec, 24.0, 1.0, false);
+  REQUIRE(sh_ranges.size() == 1);
+  REQUIRE(sh_ranges[0].category == metrics::BandingCategory::DarkShadowLuma);
+  REQUIRE(sh_ranges[0].mean_shadow_jnd > 1.0);
 
   auto chroma = make_chroma_staircase(256, 128, 10);
   auto r_ch = metrics::evaluate_banding_cpu(chroma, cfg, sc);
@@ -143,6 +147,10 @@ FIDELIS_TEST(dark_shadow_and_pure_chroma_banding_diagnosis) {
   std::vector<metrics::BandingFrameResult> ch_vec{r_ch, r_ch, r_ch};
   auto ch_diag = metrics::diagnose_banding_segment(ch_vec, 0, ch_vec.size(), false);
   REQUIRE(ch_diag.find("chroma") != std::string::npos);
+  auto ch_ranges = metrics::segment_banded_ranges({0, 1, 2}, ch_vec, 24.0, 1.0, false);
+  REQUIRE(ch_ranges.size() == 1);
+  REQUIRE(ch_ranges[0].category == metrics::BandingCategory::ChromaGradient);
+  REQUIRE(ch_ranges[0].mean_chroma_jnd > 1.0);
 }
 
 FIDELIS_TEST(sharp_edges_rejected_and_dither_masks_banding) {
@@ -204,7 +212,11 @@ FIDELIS_TEST(temporal_flicker_scene_cut_and_reference_differential) {
   auto ranges = metrics::segment_banded_ranges(s_idxs, s_frames, 24.0, 1.0, false);
   REQUIRE(ranges.size() == 2);
   REQUIRE(ranges[0].start_frame == 0 && ranges[0].end_frame == 3);
+  REQUIRE(ranges[0].category == metrics::BandingCategory::MidtoneSkyLuma);
+  REQUIRE(ranges[0].mean_mid_high_jnd > 1.0);
   REQUIRE(ranges[1].start_frame == 4 && ranges[1].end_frame == 7);
+  REQUIRE(ranges[1].category == metrics::BandingCategory::MidtoneSkyLuma);
+  REQUIRE(ranges[1].mean_mid_high_jnd > 1.0);
 
   // Reference-differential mode: identical banded encode vs banded source => ~0 introduced
   auto r_inherited = metrics::evaluate_banding_pair_cpu(banded_dark, banded_dark, cfg, sc1, sc2);

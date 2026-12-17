@@ -260,13 +260,12 @@ BandingTier classify_banding_tier(double banding_score) noexcept {
   return BandingTier::Severe;
 }
 
-std::string diagnose_banding_segment(
+BandingCategory classify_banding_segment(
     const std::vector<BandingFrameResult>& frames,
     size_t lo,
-    size_t hi,
-    bool has_reference) {
-  if (lo >= hi || hi > frames.size()) return "Clean gradient";
-  double luma = 0, sh = 0, mh = 0, ch = 0, fl = 0, intro = 0, raw = 0;
+    size_t hi) noexcept {
+  if (lo >= hi || hi > frames.size()) return BandingCategory::SubtleContouring;
+  double luma = 0, sh = 0, mh = 0, ch = 0, fl = 0;
   const double inv = 1.0 / static_cast<double>(hi - lo);
   for (size_t i = lo; i < hi; ++i) {
     luma += frames[i].luma_jnd;
@@ -274,25 +273,32 @@ std::string diagnose_banding_segment(
     mh += frames[i].mid_high_jnd;
     ch += frames[i].chroma_jnd;
     fl += frames[i].temporal_flicker_jnd;
+  }
+  luma *= inv; sh *= inv; mh *= inv; ch *= inv; fl *= inv;
+  if (fl >= 0.65 && fl >= 0.35 * std::max(luma, ch)) return BandingCategory::TemporalFlicker;
+  if (ch >= 0.70 && ch > 0.75 * luma) return BandingCategory::ChromaGradient;
+  if (sh >= mh && sh >= 0.50) return BandingCategory::DarkShadowLuma;
+  if (luma >= 0.45) return BandingCategory::MidtoneSkyLuma;
+  return BandingCategory::SubtleContouring;
+}
+
+std::string diagnose_banding_segment(
+    const std::vector<BandingFrameResult>& frames,
+    size_t lo,
+    size_t hi,
+    bool has_reference) {
+  if (lo >= hi || hi > frames.size()) return "Clean gradient";
+  double intro = 0, raw = 0;
+  const double inv = 1.0 / static_cast<double>(hi - lo);
+  for (size_t i = lo; i < hi; ++i) {
     intro += frames[i].introduced_jnd;
     raw += frames[i].severity_jnd;
   }
-  luma *= inv; sh *= inv; mh *= inv; ch *= inv; fl *= inv; intro *= inv; raw *= inv;
-
-  std::string base;
-  if (fl >= 0.65 && fl >= 0.35 * std::max(luma, ch)) {
-    base = "Temporal contour flicker / GOP pumping";
-  } else if (ch >= 0.70 && ch > 0.75 * luma) {
-    base = "4:2:0 chroma gradient banding";
-  } else if (sh >= mh && sh >= 0.50) {
-    base = "Dark shadow luma banding";
-  } else if (luma >= 0.45) {
-    base = "Midtone / sky luma gradient banding";
-  } else if (raw >= 0.35) {
-    base = "Subtle localized false contouring";
-  } else {
-    base = "Clean gradient";
-  }
+  intro *= inv; raw *= inv;
+  const BandingCategory cat = classify_banding_segment(frames, lo, hi);
+  std::string base = (cat == BandingCategory::SubtleContouring && raw < 0.35)
+                         ? "Clean gradient"
+                         : std::string(banding_category_name(cat));
   if (has_reference) {
     return (intro >= 0.55) ? ("[Introduced] " + base) : ("[Source] " + base);
   }
@@ -319,12 +325,18 @@ std::vector<BandedRange> segment_banded_ranges(
   auto emit_range = [&](size_t lo, size_t hi_inc) {
     const size_t len = hi_inc - lo + 1;
     double sum_sev = 0.0, peak_sev = 0.0, sum_intro = 0.0, sum_area = 0.0, sum_src = 0.0;
+    double sum_luma = 0.0, sum_sh = 0.0, sum_mh = 0.0, sum_ch = 0.0, sum_fl = 0.0;
     for (size_t i = lo; i <= hi_inc; ++i) {
       const double m = metric_at(i);
       sum_sev += frames[i].severity_jnd;
       sum_intro += frames[i].introduced_jnd;
       sum_src += frames[i].source_jnd;
       sum_area += frames[i].banded_area_pct;
+      sum_luma += frames[i].luma_jnd;
+      sum_sh += frames[i].shadow_jnd;
+      sum_mh += frames[i].mid_high_jnd;
+      sum_ch += frames[i].chroma_jnd;
+      sum_fl += frames[i].temporal_flicker_jnd;
       peak_sev = std::max(peak_sev, m);
     }
     if (n >= 16 && len < 4 && peak_sev < 2.2 * entry_thr) return;
@@ -342,6 +354,12 @@ std::vector<BandedRange> segment_banded_ranges(
     r.range_score = map_banding_score(active_mean);
     r.banded_area_pct = sum_area * inv;
     r.from_source = has_reference && (sum_src * inv >= 0.75 * (sum_sev * inv)) && (sum_intro * inv < 0.55);
+    r.category = classify_banding_segment(frames, lo, hi_inc + 1);
+    r.mean_luma_jnd = sum_luma * inv;
+    r.mean_shadow_jnd = sum_sh * inv;
+    r.mean_mid_high_jnd = sum_mh * inv;
+    r.mean_chroma_jnd = sum_ch * inv;
+    r.mean_flicker_jnd = sum_fl * inv;
     r.diagnosis = diagnose_banding_segment(frames, lo, hi_inc + 1, has_reference);
     out.push_back(std::move(r));
   };

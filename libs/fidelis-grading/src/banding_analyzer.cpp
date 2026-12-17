@@ -309,6 +309,9 @@ std::expected<BandingSessionResult, std::string> analyze_banding(
     std::vector<std::vector<metrics::BandingFrameResult>> gpu_out;
 
     while (bufs[cur].count > 0 || !bufs[cur].error.empty()) {
+      if (opts.cancel_requested && opts.cancel_requested->load(std::memory_order_relaxed)) {
+        return std::unexpected("Operation cancelled by user");
+      }
       if (!bufs[cur].error.empty()) return std::unexpected(bufs[cur].error);
       auto& raw = bufs[cur];
       const int cnt = raw.count;
@@ -449,6 +452,9 @@ std::expected<BandingSessionResult, std::string> analyze_banding(
 
       int cur = 0, done_in = 0;
       while (bufs[cur].count > 0 || !bufs[cur].error.empty()) {
+        if (opts.cancel_requested && opts.cancel_requested->load(std::memory_order_relaxed)) {
+          return std::unexpected("Operation cancelled by user");
+        }
         if (!bufs[cur].error.empty()) return std::unexpected(bufs[cur].error);
         auto& raw = bufs[cur];
         const int cnt = raw.count;
@@ -528,6 +534,25 @@ std::expected<BandingSessionResult, std::string> analyze_banding_files(
     const std::optional<std::filesystem::path>& ref_path,
     const std::vector<std::filesystem::path>& input_paths,
     const BandingOptions& opts) {
+  if (ref_path.has_value()) {
+    std::error_code ec;
+    if (std::filesystem::file_size(*ref_path, ec) > (64ULL << 20) && !ec) {
+      if (auto sm = io::probe_video_metadata_fast(*ref_path, opts.decoder); sm.has_value() && sm->num_frames > 0) {
+        const double s_sec = sm->num_frames / std::max(1e-3, sm->fps());
+        for (const auto& ip : input_paths) {
+          if (auto em = io::probe_video_metadata_fast(ip, opts.decoder); em.has_value() && em->num_frames > 0) {
+            const double e_sec = em->num_frames / std::max(1e-3, em->fps());
+            if (std::fabs(s_sec - e_sec) > 0.50) {
+              return std::unexpected(std::format(
+                  "Clip duration mismatch: reference has {} frames ({:.1f}s) vs [{}] has {} frames ({:.1f}s)",
+                  sm->num_frames, s_sec, ip.filename().string(), em->num_frames, e_sec));
+            }
+          }
+        }
+      }
+    }
+  }
+
   std::unique_ptr<io::IVideoSource> ref_owned;
   std::string ref_name;
   if (ref_path.has_value()) {
