@@ -54,6 +54,12 @@ target_compile_definitions(test_cli_band_e2e PRIVATE FIDELIS_CLI_PATH="$<TARGET_
 add_dependencies(test_cli_band_e2e fidelis)
 add_test(NAME test_cli_band_e2e COMMAND test_cli_band_e2e)
 
+add_executable(test_cli_lines_e2e test_cli_lines_e2e.cpp)
+target_link_libraries(test_cli_lines_e2e PRIVATE fidelis-core)
+target_compile_definitions(test_cli_lines_e2e PRIVATE FIDELIS_CLI_PATH="$<TARGET_FILE:fidelis>")
+add_dependencies(test_cli_lines_e2e fidelis)
+add_test(NAME test_cli_lines_e2e COMMAND test_cli_lines_e2e)
+
 add_executable(test_update test_update.cpp)
 target_link_libraries(test_update PRIVATE fidelis-core)
 target_compile_definitions(test_update PRIVATE

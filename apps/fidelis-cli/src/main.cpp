@@ -1,6 +1,7 @@
 #include "banding_report.hpp"
 #include "cli_parser.hpp"
 #include "json_writer.hpp"
+#include "lines_runner.hpp"
 
 #include "fidelis/color/color_pipeline.hpp"
 #include "fidelis/core/hardware_check.hpp"
@@ -33,6 +34,7 @@ void print_help() {
       "Usage:\n"
       "  fidelis check  <source> <enc1> [enc2 ...] [options]\n"
       "  fidelis band   <input1> [input2 ...] [options]\n"
+      "  fidelis lines  <input1> [input2 ...] [options]\n"
       "  fidelis info   <input>  [--decoder auto|avs|ffmpeg|y4m]\n"
       "  fidelis gui    [file1 file2 ...]\n"
       "  fidelis update [--check]\n\n"
@@ -53,7 +55,16 @@ void print_help() {
       "  --threshold <jnd>           Frame-range detection threshold in JND (default: 1.00)\n"
       "  --ranges <file|dir>         Export [start end] + severity table (AviSynth ReplaceFramesSimple compatible)\n"
       "  --conditionalreader [path]  Export AviSynth+ ConditionalReader bool file(s) (Type Bool / R start end True)\n"
-      "  --trace <file.csv>          Export per-frame banding timeline trace CSV\n";
+      "  --trace <file.csv>          Export per-frame banding timeline trace CSV\n\n"
+      "Dirty-Lines Options (fidelis lines / fidelis borders):\n"
+      "  --threshold <jnd>           Border discontinuity threshold in JND (default: 1.00)\n"
+      "  --no-autocrop               Inspect outer frame edges directly without letterbox detection\n"
+      "  --preset <continuity|balance|fillmargins>\n"
+      "                              AviSynth+ repair preset (default: continuity)\n"
+      "  --ranges <file|dir>         Export [start end] ranges (AviSynth ReplaceFramesSimple compatible)\n"
+      "  --conditionalreader [path]  Export AviSynth+ ConditionalReader multi-slot file (Type int / Default 0)\n"
+      "  --cr-bool                   Use single-filter Type Bool mode for --conditionalreader\n"
+      "  --trace <file.csv>          Export per-frame border severity & active crop CSV\n";
 }
 
 const char* matrix_name(core::ColorMatrix m) {
@@ -286,6 +297,7 @@ int main(int argc, char** argv) {
     case cli::Command::Info: return run_info(*parsed);
     case cli::Command::Check: return run_check(*parsed);
     case cli::Command::Band: return run_band(*parsed);
+    case cli::Command::Lines: return cli::run_lines(*parsed);
     case cli::Command::Gui: return run_gui(*parsed);
     case cli::Command::Update: return core::update::run(parsed->update_check_only);
   }

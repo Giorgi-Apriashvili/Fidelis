@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fidelis/grading/dirty_lines_analyzer.hpp"
 #include "fidelis/grading/transparency_grader.hpp"
 
 #include <cctype>
@@ -14,7 +15,7 @@
 
 namespace fidelis::cli {
 
-enum class Command { Help, Version, Check, Band, Info, Gui, Update };
+enum class Command { Help, Version, Check, Band, Lines, Info, Gui, Update };
 
 struct ParsedArgs {
   Command cmd = Command::Help;
@@ -30,6 +31,9 @@ struct ParsedArgs {
   std::optional<std::filesystem::path> conditional_reader_out;
   std::optional<std::filesystem::path> trace_out;
   double band_threshold_jnd = 1.0;
+  bool no_autocrop = false;
+  bool cr_bool_mode = false;
+  grading::EdgeRepairPreset repair_preset = grading::EdgeRepairPreset::ContinuityFixer;
   bool no_progress = false;
   grading::GradeOptions opts;
 };
@@ -44,11 +48,15 @@ inline bool is_video_or_script_path(std::string_view sv) {
 
 inline std::filesystem::path resolve_log_path(const ParsedArgs& args) {
   const bool is_band = (args.cmd == Command::Band);
+  const bool is_lines = (args.cmd == Command::Lines);
   const std::filesystem::path anchor =
-      is_band ? (args.ref_source.has_value() ? *args.ref_source
-                                             : (!args.encodes.empty() ? args.encodes[0] : args.source))
-              : args.source;
-  const std::string default_name = anchor.stem().string() + (is_band ? "_fidelis_band.log" : "_fidelis_check.log");
+      (is_band || is_lines)
+          ? (args.ref_source.has_value() ? *args.ref_source
+                                         : (!args.encodes.empty() ? args.encodes[0] : args.source))
+          : args.source;
+  const char* suffix = is_lines ? "_fidelis_lines.log"
+                                : (is_band ? "_fidelis_band.log" : "_fidelis_check.log");
+  const std::string default_name = anchor.stem().string() + suffix;
   if (args.log_out.has_value()) {
     const auto& p = *args.log_out;
     std::error_code ec;
@@ -86,6 +94,7 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
   int i = 2;
   if (first == "check") out.cmd = Command::Check;
   else if (first == "band" || first == "banding") out.cmd = Command::Band;
+  else if (first == "lines" || first == "borders" || first == "dirty-lines") out.cmd = Command::Lines;
   else if (first == "info") out.cmd = Command::Info;
   else if (first == "gui") {
     out.cmd = Command::Gui;
@@ -187,6 +196,21 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
     } else if (a == "--trace") {
       auto v = need_val(a); if (!v) return std::unexpected(v.error());
       out.trace_out = std::filesystem::path(*v);
+    } else if (a == "--no-autocrop") {
+      out.no_autocrop = true;
+    } else if (a == "--cr-bool") {
+      out.cr_bool_mode = true;
+    } else if (a == "--preset") {
+      auto v = need_val(a); if (!v) return std::unexpected(v.error());
+      if (*v == "continuity" || *v == "continuityfixer" || *v == "edgefixer") {
+        out.repair_preset = grading::EdgeRepairPreset::ContinuityFixer;
+      } else if (*v == "balance" || *v == "balanceborders") {
+        out.repair_preset = grading::EdgeRepairPreset::BalanceBorders;
+      } else if (*v == "fillmargins" || *v == "fill") {
+        out.repair_preset = grading::EdgeRepairPreset::FillMargins;
+      } else {
+        return std::unexpected(std::format("Invalid --preset '{}' (expected continuity|balance|fillmargins)", *v));
+      }
     } else if (a == "--no-progress") {
       out.no_progress = true;
     } else if (a.starts_with("--")) {
@@ -205,6 +229,9 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
     for (size_t k = 1; k < pos.size(); ++k) out.encodes.emplace_back(pos[k]);
   } else if (out.cmd == Command::Band) {
     if (pos.empty()) return std::unexpected("Usage: fidelis band <input1> [input2 ...] [--ref <source>]");
+    for (const auto& p : pos) out.encodes.emplace_back(p);
+  } else if (out.cmd == Command::Lines) {
+    if (pos.empty()) return std::unexpected("Usage: fidelis lines <input1> [input2 ...] [options]");
     for (const auto& p : pos) out.encodes.emplace_back(p);
   }
   return out;
