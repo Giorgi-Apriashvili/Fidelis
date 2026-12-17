@@ -25,6 +25,28 @@ Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(
 
 ---
 
+## Installation (Windows 10/11 x64)
+
+Download the latest release from **[GitHub Releases](https://github.com/Giorgi-Apriashvili/Fidelis/releases/latest)** (all binaries are verified against `SHA256SUMS.txt` using Windows CNG SHA-256):
+
+- **Per-User Installer (`fidelis-<version>-windows-x64-setup.exe`)**: Installs `fidelis.exe`, `fidelis-gui.exe`, Start Menu shortcut, and bundled `vendor\` runtime fallbacks (`AviSynth+`, `FFMS2`, `ffmpeg`/`ffprobe`) to `%USERPROFILE%\programs\fidelis` with no admin rights required, adding `bin` to your user `PATH` (preserving `%VAR%` entries).
+- **Full Portable Zip (`fidelis-<version>-windows-x64-full.zip`)**: Self-contained archive including `vendor\` fallback runtimes (`AviSynth+`, `FFMS2`, `ffmpeg`/`ffprobe`) for machines without those tools installed on `PATH`.
+- **Slim Portable Zip (`fidelis-<version>-windows-x64.zip`)**: Minimal archive (`fidelis.exe` + `fidelis-gui.exe`) for systems that already have AviSynth+ x64, `FFMS2`, and `ffmpeg`/`ffprobe` installed.
+
+### Built-In Self-Updater
+
+Fidelis checks GitHub Releases and verifies every downloaded payload against `SHA256SUMS.txt` using Windows CNG SHA-256 before replacing any binary, refusing unverified or mismatched payloads and preserving any installed `vendor\` directory:
+
+```powershell
+# Check if a newer release is available without modifying anything
+fidelis update --check
+
+# Download, verify SHA-256, and upgrade in place (portable zip or silent Inno Setup upgrade)
+fidelis update
+```
+
+---
+
 ## Key Capabilities
 
 - **100% Native In-Tree Psychovisual Engine** (zero external metric libraries):
@@ -66,27 +88,6 @@ Per-frame regime-adaptive scores are pooled inside ~1-second scene windows (`0.7
 
 ---
 
-## Install & Auto-Update (Windows x64)
-
-Prebuilt releases are published on the [GitHub Releases](https://github.com/Giorgi-Apriashvili/Fidelis/releases) page with SHA-256 checksums (`SHA256SUMS.txt`):
-
-- **Per-user Installer (`fidelis-<version>-windows-x64-setup.exe`)**: Installs to `%USERPROFILE%\programs\fidelis` with no admin rights required and adds `bin` to your user `PATH` (preserving `%VAR%` entries).
-- **Portable Zip (`fidelis-<version>-windows-x64.zip`)**: Extract anywhere and run `fidelis.exe` directly.
-
-### Built-In Self-Updater
-
-Fidelis verifies every downloaded release against `SHA256SUMS.txt` using Windows CNG SHA-256 before replacing any binary, and refuses unverified or mismatched payloads:
-
-```powershell
-# Check if a newer release is available without modifying anything
-fidelis update --check
-
-# Download, verify SHA-256, and upgrade in place (portable zip or silent Inno Setup upgrade)
-fidelis update
-```
-
----
-
 ## Build, Package & Release
 
 Requires CMake 3.25+, Ninja, Clang 22 or MSVC (C++23), Windows SDK, and Vulkan SDK (`glslc`).
@@ -103,8 +104,8 @@ cmake --build --preset release --target dist
 Tagging a release (`vX.Y.Z` matching `project(Fidelis VERSION X.Y.Z)` in `CMakeLists.txt`) triggers the GitHub Actions workflow to build and test both `msvc-release` and `clang-cl-release`, package the portable `.zip` and Inno Setup `-setup.exe`, generate `SHA256SUMS.txt`, and publish the GitHub Release automatically:
 
 ```powershell
-git tag v0.1.0
-git push origin main v0.1.0
+git tag v1.0.0
+git push origin main v1.0.0
 ```
 
 ---

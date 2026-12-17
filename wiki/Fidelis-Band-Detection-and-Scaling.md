@@ -6,7 +6,7 @@ Technical reference for `fidelis band`, its spatio-chromatic and temporal bandin
 
 ```text
 =====================================================================================
-Fidelis v0.1.0 | Mode: Banding Analysis (Blind, 2 inputs)
+Fidelis v1.0.0 | Mode: Banding Analysis (Blind, 2 inputs)
 Compute: Vulkan (NVIDIA GeForce RTX 4090) + AVX2 (32T) | Threshold: 1.00 JND | Evaluated: 3600 frames
 Date: 2026-12-16 23:55:00
 =====================================================================================
@@ -122,7 +122,7 @@ Frame ranges are segmented on the active per-frame severity (`introduced_jnd` wh
 Each detected range is written as `<start_frame> <end_frame>` followed by an inline `#` metadata comment table:
 
 ```text
-# Fidelis v0.1.0 Banding Frame Ranges | Input: source.avs | Mode: Blind | Threshold: 1.00 JND | Ranges: 2
+# Fidelis v1.0.0 Banding Frame Ranges | Input: source.avs | Mode: Blind | Threshold: 1.00 JND | Ranges: 2
 # Format: <start_frame> <end_frame>   # compatible with AviSynth ReplaceFramesSimple
 # Columns: Start  End  # Len | Start-End Time | MeanSev | PeakSev | Score | Area% | Diagnosis
 120 239   #  120f | 00:00:05.005-00:00:09.968 | sev 3.40 (peak 4.92) | score 70.48 | area 18.2% | Dark shadow luma banding
@@ -136,7 +136,7 @@ Because AviSynth `ReplaceFramesSimple(clip, debanded, filename="ranges.txt")` pa
 Exports a plain-text boolean file for the built-in AviSynth+ `ConditionalReader` and `ConditionalFilter` core filters (requiring no external plugins). Leading `#` comments document the input, mode, threshold, usage snippet, and per-range metrics, followed by `Type Bool`, `Default False`, and inclusive frame entries (`R <start> <end> True` for multi-frame ranges, `<frame> True` for single-frame hits):
 
 ```text
-# Fidelis v0.1.0 AviSynth+ ConditionalReader Banding Ranges
+# Fidelis v1.0.0 AviSynth+ ConditionalReader Banding Ranges
 # Input: source.avs | Mode: Blind | Threshold: 1.00 JND | Ranges: 2
 # AviSynth+ usage:
 #   ConditionalFilter(src, debanded, src, "IsBanded")

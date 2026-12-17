@@ -6,7 +6,7 @@ Reference for every header field, table column, JSON field, calibration curve, a
 
 ```text
 =====================================================================================
-Fidelis v0.1.0 | Source: Source.avs (1920x804, 23.976 fps, 8-bit, AviSynth+ (.avs))
+Fidelis v1.0.0 | Source: Source.avs (1920x804, 23.976 fps, 8-bit, AviSynth+ (.avs))
 Compute: Vulkan (NVIDIA GeForce RTX 4090) + AVX2 (32T) | Content Profile: Fine Grain | Evaluated: 4200 frames
 Date: 2026-12-16 01:05:10
 =====================================================================================
