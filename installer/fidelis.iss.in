@@ -24,7 +24,7 @@ LicenseFile=@FIDELIS_STAGE_DIR_NATIVE@\LICENSE
 OutputDir=@FIDELIS_DIST_DIR_NATIVE@
 OutputBaseFilename=fidelis-@PROJECT_VERSION@-windows-x64-setup
 UninstallDisplayName=Fidelis
-UninstallDisplayIcon={app}\bin\fidelis.exe
+UninstallDisplayIcon={app}\bin\fidelis-gui.exe
 SetupIconFile=@FIDELIS_ICON_NATIVE@
 Compression=lzma2
 SolidCompression=yes
@@ -32,9 +32,13 @@ WizardStyle=modern
 
 [Files]
 Source: "@FIDELIS_STAGE_DIR_NATIVE@\fidelis.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "@FIDELIS_STAGE_DIR_NATIVE@\fidelis-gui.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "@FIDELIS_STAGE_DIR_NATIVE@\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "@FIDELIS_STAGE_DIR_NATIVE@\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "@FIDELIS_STAGE_DIR_NATIVE@\assets\fidelis-icon.png"; DestDir: "{app}\assets"; Flags: ignoreversion
+
+[Icons]
+Name: "{userprograms}\Fidelis"; Filename: "{app}\bin\fidelis-gui.exe"; WorkingDir: "{app}\bin"
 
 [Registry]
 ; Append bin to the user PATH only when it is not already there. expandsz keeps existing
@@ -43,6 +47,7 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 
 [UninstallDelete]
 Type: files; Name: "{app}\bin\fidelis.exe.old"
+Type: files; Name: "{app}\bin\fidelis-gui.exe.old"
 Type: dirifempty; Name: "{app}\bin"
 Type: dirifempty; Name: "{app}\assets"
 

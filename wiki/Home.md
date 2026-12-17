@@ -13,7 +13,12 @@ Each tool in the Fidelis suite has its own reference pages documenting output co
 - **[Fidelis Band — Detection, Metrics & Scaling](Fidelis-Band-Detection-and-Scaling)**  
   Blind and reference-differential banding analysis (`fidelis band`), ITU-R BT.1886 Barten CSF 3-ribbon (`20x4 px`) edge-blocked bald-terrace staircase model, raw pixel dither/grain separation, temporal contour flicker, contiguous `[range][severity]` segmentation, AviSynth `ReplaceFramesSimple` (`--ranges`) and `ConditionalReader` (`--conditionalreader`) exports, and `--trace` CSV / `--json` schemas.
 - **[CLI Reference & Workflows](CLI-Reference-and-Workflows)**  
-  Commands (`fidelis check`, `fidelis band`, `fidelis info`, `fidelis update`), options (`--json`, `--log`, `--ref`, `--threshold`, `--ranges`, `--conditionalreader`, `--trace`, `--backend`, `--decoder`, `--crop`, `--nits`, sampling), pre-flight auto-crop and frame-sync checks, and exit codes.
+  Commands (`fidelis check`, `fidelis band`, `fidelis info`, `fidelis gui`, `fidelis update`), options (`--json`, `--log`, `--ref`, `--threshold`, `--ranges`, `--conditionalreader`, `--trace`, `--backend`, `--decoder`, `--crop`, `--nits`, sampling), pre-flight auto-crop and frame-sync checks, and exit codes.
+
+### `fidelis-gui` Desktop Workstation
+
+- **[Fidelis GUI Workstation](Fidelis-GUI-Workstation)**  
+  Native Windows Direct2D / DirectWrite desktop workstation (`fidelis-gui.exe`) with `Transparency Check` and `Banding & Deband Builder` tabs, pre-check and post-check Banding Category -> `ConditionalReader` (`Type int` / `Default 0`) slot mapping for AviSynth+ `ConditionalSelect`, scrubbable timelines, and built-in Frame Inspector (`Normal SDR`, `1:1 A/B` toggle & split wipe, `Histogram("luma")` 16x contour view, and `JND Heatmap`).
 
 ## Reading a `fidelis check` Summary Line
 

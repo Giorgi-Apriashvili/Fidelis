@@ -56,6 +56,9 @@ add_subdirectory(libs/fidelis-metrics)
 add_subdirectory(libs/fidelis-compute)
 add_subdirectory(libs/fidelis-grading)
 add_subdirectory(apps/fidelis-cli)
+if(WIN32)
+  add_subdirectory(apps/fidelis-gui)
+endif()
 add_subdirectory(tests)
 
 install(FILES README.md LICENSE DESTINATION .)
@@ -98,25 +101,26 @@ if(WIN32)
 
   set(FIDELIS_STAGED
     "${FIDELIS_STAGE_DIR}/fidelis.exe"
+    "${FIDELIS_STAGE_DIR}/fidelis-gui.exe"
     "${FIDELIS_STAGE_DIR}/README.md"
     "${FIDELIS_STAGE_DIR}/LICENSE"
     "${FIDELIS_STAGE_DIR}/assets/fidelis-icon.png")
   add_custom_command(OUTPUT ${FIDELIS_STAGED}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${FIDELIS_STAGE_DIR}/assets"
-    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:fidelis>"
+    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:fidelis>" "$<TARGET_FILE:fidelis-gui>"
             "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
             "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
             "${FIDELIS_STAGE_DIR}"
     COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/assets/fidelis-icon.png"
             "${FIDELIS_STAGE_DIR}/assets"
-    DEPENDS fidelis "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+    DEPENDS fidelis fidelis-gui "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
             "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/fidelis-icon.png"
     COMMENT "Staging Fidelis release files"
     VERBATIM)
   add_custom_command(OUTPUT "${FIDELIS_ZIP}"
     COMMAND ${CMAKE_COMMAND} -E tar cf "${FIDELIS_ZIP}" --format=zip --
-            fidelis.exe README.md LICENSE assets/fidelis-icon.png
+            fidelis.exe fidelis-gui.exe README.md LICENSE assets/fidelis-icon.png
     WORKING_DIRECTORY "${FIDELIS_STAGE_DIR}"
     DEPENDS ${FIDELIS_STAGED}
     COMMENT "Packing ${FIDELIS_ZIP}"

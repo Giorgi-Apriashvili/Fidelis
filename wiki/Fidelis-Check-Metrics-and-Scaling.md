@@ -26,7 +26,7 @@ Worst Scene Windows (Diagnostic Breakdown):
 
 | Field | Meaning |
 | :--- | :--- |
-| `Source` | Source filename, active dimensions (`WxH`), frame rate, bit depth, and active decoder backend (`AviSynth+ (.avs)`, `AviSynth+ (BestSource/...)`, `FFmpeg Stream`, or `Native Y4M`). |
+| `Source` | Source filename, active dimensions (`WxH`), frame rate, bit depth, and active decoder backend (`AviSynth+ (.avs)`, `AviSynth+ (FFVideoSource/...)`, `FFmpeg Stream`, or `Native Y4M`). |
 | `Compute` | Execution backend: `Vulkan (<GPU>) + AVX2 (<N>T)` when the Vulkan 1.3 compute pipeline executes planar color conversion (`YUV/RGB -> LinearRGB + DKL + XYB`) and all five psychovisual analyzers (`CVVDP`, `SSIMULACRA2`, `GrainTexture`, `Butteraugli`, `Banding`) in `DEVICE_LOCAL` VRAM on a dedicated async-compute queue with `HOST_CACHED` staging buffers while `<N>` CPU threads handle parallel decoding, staging, and final tile reductions; or `CPU AVX2 (<N>T)` when running pure CPU. |
 | `Content Profile` | Dominant film-grain regime voted across evaluated frames (see [Content Profiles & Pillar Weights](#content-profiles--pillar-weights)). |
 | `Evaluated` | Total sampled frames evaluated after `--start`, `--frames`, and `--every`. |

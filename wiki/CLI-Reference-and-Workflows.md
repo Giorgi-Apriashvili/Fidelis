@@ -8,6 +8,7 @@ Command-line usage, options, pre-flight checks, and exit codes for `fidelis`.
 fidelis check  <source> <enc1> [enc2 ...] [options]
 fidelis band   <input1> [input2 ...] [options]
 fidelis info   <input>  [--decoder auto|avs|ffmpeg|y4m]
+fidelis gui    [file1 file2 ...]
 fidelis update [--check]
 fidelis --version
 fidelis --help
@@ -24,7 +25,7 @@ Grades one or more candidate encodes against a single reference source in one pa
 | `--json <file>` | off | Write full structured metrics, warnings, and up to 5 worst scene windows per encode to `<file>`. |
 | `--log [file]` | off | Write the human-readable report to `<source_dir>/<sourcename>_fidelis_check.log` (or `<file>`, or `<dir>/<sourcename>_fidelis_check.log` if a directory is given). Appends with a blank separator line if the file already exists. |
 | `--backend <auto\|vulkan\|cpu>` | `auto` | Select full Vulkan 1.3 GPU compute (planar color conversion, `CVVDP`, `SSIMULACRA2`, `GrainTexture`, `Butteraugli`, and `Banding` in `DEVICE_LOCAL` VRAM) + CPU decode/reduction, require Vulkan, or force pure CPU AVX2. On Windows systems without `vulkan-1.dll`, `auto` falls back cleanly to CPU AVX2. |
-| `--decoder <auto\|avs\|ffmpeg\|y4m>` | `auto` | Container decoding preference. `.avs` always uses native AviSynth+ C-API; `.y4m` uses the built-in Y4M reader; containers try AviSynth+ (`BestSource` with `cachemode=0`, `L-SMASH`, `FFMS2`) then fall back to `FFmpeg Stream`. |
+| `--decoder <auto\|avs\|ffmpeg\|y4m>` | `auto` | Container decoding preference. `.avs` always uses native AviSynth+ C-API; `.y4m` uses the built-in Y4M reader; containers default to AviSynth+ `FFVideoSource` (`FFMS2`, reusing/caching `.ffindex` with in-memory read-only fallback), falling back to `L-SMASH`, `BestSource` (`cachemode=0`), and `FFmpeg Stream`. |
 | `--start <frame>` | `0` | Zero-based starting source frame index. |
 | `--frames <count>` | all | Maximum number of sampled frames to evaluate (`0` = all remaining frames). |
 | `--every <stride>` | `1` | Frame sampling stride (e.g., `--every 10` evaluates every 10th frame). Note: temporal grain refresh requires consecutive frames (`stride == 1`). |
@@ -84,8 +85,20 @@ Reports:
 Before grading starts, `fidelis check` runs pre-flight verification for each encode against the source:
 
 - **Automatic Letterbox / Pillarbox Crop**: When the source is larger than the encode (for example, an uncropped Blu-ray `.mkv` compared against a cropped encode), Fidelis detects black borders, checks whether the active cropped region spatially matches the encode, applies a zero-copy `CropRect` subview to the source, and prints a `[WARN]` line in console, `--log`, and `--json`.
+- **Duration & Frame-Rate Mismatch Rejection**: Comparing clips of different lengths (`|source_frames - encode_frames| > 2`, such as a full movie against a short encode snippet) or mismatched frame rates (`> 0.15 fps`) is rejected immediately as an error before decoding or indexing begins. Minor `1–2` frame container-boundary differences remain allowed with a `[WARN]` for `±2` frame sync alignment.
 - **Scaling Mismatch Rejection**: If the encode was downscaled/upscaled rather than cropped (e.g., `1080p` source vs `720p` encode), pre-flight rejects the comparison with an error rather than reporting invalid numbers.
-- **Frame-Sync Offset Detection**: On random-access sources (`.avs`, `.y4m`, `BestSource`), pre-flight checks `±2` frame shifts around the start of the clip and warns/aligns if a constant 1–2 frame offset is detected.
+- **Frame-Sync Offset Detection**: On random-access sources (`.avs`, `.y4m`, `FFVideoSource`), pre-flight checks `±2` frame shifts around the start of the clip and warns/aligns if a constant 1–2 frame offset is detected.
+
+---
+
+## `fidelis gui`
+
+Launches the sibling `fidelis-gui.exe` Windows Direct2D desktop workstation (detached from the terminal) and optionally pre-loads any specified `.avs` / `.mkv` / `.y4m` files. See [Fidelis GUI Workstation](Fidelis-GUI-Workstation) for workflow details, `ConditionalSelect` category ID mapping, and Frame Inspector shortcuts.
+
+```powershell
+fidelis gui
+fidelis gui Source.avs enc1.mkv
+```
 
 ---
 
