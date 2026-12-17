@@ -37,7 +37,7 @@ bool GuiApp::init_window(HINSTANCE hinst, int ncmdshow, const std::vector<std::f
   wc.lpszClassName = kWndClassName;
   RegisterClassExW(&wc);
 
-  const std::wstring title = to_wide_utf8(std::format("Fidelis v{} - Video Transparency & Banding Workstation", FIDELIS_VERSION));
+  const std::wstring title = to_wide_utf8(std::format("Fidelis v{} - Video Encoding Verification Workstation", FIDELIS_VERSION));
   hwnd_ = CreateWindowExW(
       WS_EX_ACCEPTFILES, kWndClassName, title.c_str(), WS_OVERLAPPEDWINDOW,
       CW_USEDEFAULT, CW_USEDEFAULT, 1380, 880, nullptr, nullptr, hinst, this);

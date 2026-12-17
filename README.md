@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/fidelis-icon.png" alt="Fidelis Logo" width="112" height="112" />
   <h1>Fidelis</h1>
-  <p><strong>Native C++23 + AVX2 + Vulkan 1.3 Compute Video Transparency &amp; Banding Verification Suite</strong></p>
+  <p><strong>Native C++23 + AVX2 + Vulkan 1.3 Compute Video Transparency, Banding &amp; Dirty-Lines Verification Suite</strong></p>
   <p>
     <a href="https://github.com/Giorgi-Apriashvili/Fidelis/actions/workflows/build.yml">
       <img src="https://github.com/Giorgi-Apriashvili/Fidelis/actions/workflows/build.yml/badge.svg" alt="Build &amp; Release" />
@@ -15,7 +15,7 @@
   </p>
 </div>
 
-**Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film &amp; Blu-ray video encoding workflows. It grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a calibrated **`0.00 – 100.00` Transparency Scale**, detects luma/chroma/temporal banding for AviSynth+ `ConditionalSelect` &amp; `ReplaceFramesSimple`, and ships with a native Windows Direct2D desktop workstation (`fidelis-gui.exe`).
+**Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film &amp; Blu-ray video encoding workflows. It grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a calibrated **`0.00 – 100.00` Transparency Scale**, detects luma/chroma/temporal banding (`fidelis band`) and `1–4 px` dirty border lines (`fidelis lines`) with AviSynth+ `ConditionalSelect` &amp; `ReplaceFramesSimple` repair exports, and ships with a native Windows Direct2D desktop workstation (`fidelis-gui.exe`).
 
 Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(M/P5)`, `Grain`, `Shad%`, `Peak`, `Band`), Content Profile weights, JSON fields, diagnostic thresholds, and CLI options are documented in the **[GitHub Wiki](https://github.com/Giorgi-Apriashvili/Fidelis/wiki)** (source in [`wiki/`](wiki/Home.md)).
 
@@ -105,8 +105,8 @@ cmake --build --preset release --target dist
 Tagging a release (`vX.Y.Z` matching `project(Fidelis VERSION X.Y.Z)` in `CMakeLists.txt`) triggers the GitHub Actions workflow to build and test both `msvc-release` and `clang-cl-release`, package the portable `.zip` and Inno Setup `-setup.exe`, generate `SHA256SUMS.txt`, and publish the GitHub Release automatically:
 
 ```powershell
-git tag v1.0.0
-git push origin main v1.0.0
+git tag v1.1.0
+git push origin main v1.1.0
 ```
 
 ---
