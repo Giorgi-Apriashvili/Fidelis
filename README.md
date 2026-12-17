@@ -1,18 +1,27 @@
-<p align="center">
-  <img src="assets/fidelis-icon.png" alt="Fidelis Logo" width="160" />
-</p>
+<div align="center">
+  <img src="assets/fidelis-icon.png" alt="Fidelis Logo" width="112" height="112" />
+  <h1>Fidelis</h1>
+  <p><strong>Native C++23 + AVX2 + Vulkan 1.3 Compute Video Transparency &amp; Banding Verification Suite</strong></p>
+  <p>
+    <a href="https://github.com/Giorgi-Apriashvili/Fidelis/actions/workflows/build.yml">
+      <img src="https://github.com/Giorgi-Apriashvili/Fidelis/actions/workflows/build.yml/badge.svg" alt="Build &amp; Release" />
+    </a>
+    <a href="https://github.com/Giorgi-Apriashvili/Fidelis/releases/latest">
+      <img src="https://img.shields.io/github/v/release/Giorgi-Apriashvili/Fidelis?include_prereleases" alt="Latest Release" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" />
+    </a>
+  </p>
+</div>
 
-<h1 align="center">Fidelis</h1>
-<p align="center"><strong>Native C++23 + AVX2 + Vulkan Compute Video Transparency Verification Suite</strong></p>
-<p align="center">
-  <a href="https://github.com/Giorgi-Apriashvili/Fidelis/actions/workflows/build.yml">
-    <img src="https://github.com/Giorgi-Apriashvili/Fidelis/actions/workflows/build.yml/badge.svg" alt="Build Status" />
-  </a>
-</p>
-
-**Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film & Blu-ray video encoding workflows. It grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a calibrated **`0.00 – 100.00` Transparency Scale**.
+**Fidelis** is a modular, 100% native in-tree **C++23 + AVX2 + Vulkan Compute** software suite designed for film &amp; Blu-ray video encoding workflows. It grades candidate encodes (`enc1.mkv`, `enc2.mkv`, `enc1.avs`, ...) against a reference source (`source.avs` or `source.mkv`) on a calibrated **`0.00 – 100.00` Transparency Scale**, detects luma/chroma/temporal banding for AviSynth+ `ConditionalSelect` &amp; `ReplaceFramesSimple`, and ships with a native Windows Direct2D desktop workstation (`fidelis-gui.exe`).
 
 Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(M/P5)`, `Grain`, `Shad%`, `Peak`, `Band`), Content Profile weights, JSON fields, diagnostic thresholds, and CLI options are documented in the **[GitHub Wiki](https://github.com/Giorgi-Apriashvili/Fidelis/wiki)** (source in [`wiki/`](wiki/Home.md)).
+
+<div align="center">
+  <img src="assets/fidelis-preview.png" alt="Fidelis Workstation Preview" width="100%" />
+</div>
 
 ---
 
@@ -97,6 +106,23 @@ Tagging a release (`vX.Y.Z` matching `project(Fidelis VERSION X.Y.Z)` in `CMakeL
 git tag v0.1.0
 git push origin main v0.1.0
 ```
+
+---
+
+## System Requirements
+
+| Component | Minimum | Recommended |
+| :--- | :--- | :--- |
+| **OS** | Windows 10 (64-bit, 1809+) | Windows 11 (64-bit) |
+| **CPU** | 64-bit x86 with **AVX2 + FMA** (Intel Haswell 2013+ / AMD Excavator 2015+) | 8+ cores / 16+ threads |
+| **GPU** | Optional (automatically falls back to CPU AVX2); for GPU acceleration: **Vulkan 1.3** GPU with **2 GB VRAM** (1080p) / **4 GB VRAM** (4K) | Dedicated Vulkan 1.3 GPU with async compute & **6+ GB VRAM** |
+| **RAM** | 8 GB (1080p) / 16 GB (4K or multi-encode) | 16–32 GB |
+| **Runtime Tools** | None for `.y4m`; system **AviSynth+ 3.7+ (x64)** + `FFMS2` (`ffms2.dll`) and `ffmpeg`/`ffprobe` on `PATH` (installer & `-full.zip` bundle fallbacks under `vendor\`) | System AviSynth+ 3.7.3+ (x64) + `FFMS2` + `ffmpeg`/`ffprobe` on `PATH` |
+
+### Hardware Fallbacks & Runtime Resolution
+- **CPU Guard**: Both `fidelis.exe` and `fidelis-gui.exe` check `AVX2 + FMA` via baseline non-AVX2 `CPUID` before initialization. Unsupported CPUs exit cleanly with code `3` (printing an error on `stderr` or showing an error dialog in GUI mode) instead of crashing with an illegal-instruction exception.
+- **Vulkan 1.3 & Adaptive VRAM Scaling**: `--backend auto` requires a hardware Vulkan 1.3 compute GPU (skipping software/CPU adapters such as WARP, Lavapipe, or SwiftShader so native CPU AVX2 runs instead). On VRAM-constrained GPUs, batch size automatically steps down (`8 -> 4 -> 2 -> 1`) with a `[WARN]` notice and zero speed impact on high-VRAM GPUs; if even `batch = 1` does not fit, `auto` falls back cleanly to CPU AVX2. Mid-run `VK_ERROR_DEVICE_LOST` / TDR timeouts report a specific diagnostic.
+- **Bundled `vendor\` Fallback**: Fidelis always checks system-installed `AviSynth.dll` (preserving your `plugins64+`), autoloaded `FFVideoSource`, and `ffmpeg`/`ffprobe` on `PATH` **first**, falling back to `<install_dir>\bin\vendor\` (`avisynth\`, `ffms2\`, `ffmpeg\`) only when missing. Standard `fidelis update` downloads remain slim (~1.5 MB) and preserve any installed `vendor\` directory.
 
 ---
 

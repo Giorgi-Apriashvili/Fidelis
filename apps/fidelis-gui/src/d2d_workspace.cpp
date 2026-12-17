@@ -104,6 +104,21 @@ void GuiPanels::render_inspector(const DrawCtx& ctx, D2D1_RECT_F area, GuiState&
       const auto interp = (scale >= 1.0f) ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
                                           : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
       ctx.rt->DrawBitmap(frame_bmp_.get(), image_dest_rect_, 1.0f, interp);
+      if (state.view_mode == InspectorViewMode::AbCompare && state.ab_split_wipe && state.has_cached_ref) {
+        const float sx = image_dest_rect_.left + (image_dest_rect_.right - image_dest_rect_.left) * state.ab_split_x;
+        const float py = std::max(viewport_rect_.top + 6.0f, image_dest_rect_.top + 8.0f);
+        auto draw_tag = [&](float lx, std::string_view tag, const D2D1_COLOR_F& col) {
+          const D2D1_RECT_F tr = D2D1::RectF(lx, py, lx + 78.0f, py + 20.0f);
+          ctx.fill_rrect(tr, 4.0f, D2D1::ColorF(0.04f, 0.06f, 0.09f, 0.82f));
+          ctx.stroke_rrect(tr, 4.0f, col, 1.0f);
+          ctx.text(tr, tag, ctx.fonts->mono_small.get(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
+        if (sx - image_dest_rect_.left > 86.0f) draw_tag(image_dest_rect_.left + 8.0f, "B: SOURCE", theme::kAmber);
+        if (image_dest_rect_.right - sx > 86.0f) {
+          draw_tag(image_dest_rect_.right - 86.0f,
+                   state.active_tab == ActiveTab::Check ? "A: ENCODE" : "A: TARGET", theme::kCyan);
+        }
+      }
       ctx.rt->PopAxisAlignedClip();
     }
   } else {

@@ -2,6 +2,8 @@
 
 Technical reference for `fidelis-gui.exe`, the native Windows Direct2D / DirectWrite desktop workstation for video transparency grading, banding analysis, AviSynth+ `ConditionalSelect` / `ConditionalReader` authoring, and interactive frame inspection.
 
+![Fidelis Workstation Preview](https://raw.githubusercontent.com/Giorgi-Apriashvili/Fidelis/main/assets/fidelis-preview.png)
+
 ## Launching
 
 - Run `fidelis-gui.exe` directly from the Start Menu (`Fidelis`) or install directory (`%USERPROFILE%\programs\fidelis\bin\`).
@@ -12,6 +14,7 @@ Technical reference for `fidelis-gui.exe`, the native Windows Direct2D / DirectW
   fidelis gui Source.avs enc1.mkv enc2.mkv
   ```
 - Drag and drop `.avs`, `.vpy`, `.mkv`, `.mp4`, `.m2ts`, `.ts`, `.avi`, `.mov`, `.webm`, `.y4m`, or `.yuv` files onto the window at any time.
+- **Hardware & Runtime Fallbacks**: On CPUs lacking `AVX2 + FMA`, `fidelis-gui.exe` displays a native error dialog and exits cleanly before running SIMD code. In `Backend: Auto`, software Vulkan adapters are skipped, low-VRAM GPUs step batch size down (`8 -> 4 -> 2 -> 1`) or fall back cleanly to CPU AVX2 with a warning, and system AviSynth+ / `PATH` `ffmpeg` always take priority over bundled `vendor\` fallback binaries.
 
 ---
 

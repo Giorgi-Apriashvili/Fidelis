@@ -32,6 +32,12 @@ Rank Encode                      Score  Verdict Tier                   CVVDP SSI
 - **Target `100.0%`**: `Shad%` (below `100%` means shadow grain loss; above `102%` indicates added shadow noise or sharpening).
 - **Lower is better**: `Peak` (`0.00` is identical; higher values indicate stronger localized perceptual defects) and `Band` (`0.00` is zero encoder-introduced banding in JND units).
 
+## System Requirements & Hardware Fallbacks
+
+- **OS & CPU**: Windows 10/11 (64-bit) with an **AVX2 + FMA** x86-64 CPU (CPUs lacking AVX2/FMA exit cleanly with code `3` and an explicit error message/dialog before entering SIMD code).
+- **GPU (Optional)**: Hardware **Vulkan 1.3** compute GPU (`2 GB` minimum / `6+ GB` recommended VRAM). In `--backend auto`, software Vulkan adapters (WARP, Lavapipe, SwiftShader) are skipped in favor of native CPU AVX2, low-VRAM GPUs adaptively step batch size down (`8 -> 4 -> 2 -> 1`) with no penalty on high-VRAM GPUs, and out-of-VRAM streams fall back automatically to CPU AVX2.
+- **Runtime Tools**: System-installed AviSynth+ (`System32\AviSynth.dll` / `plugins64+`) and `ffmpeg`/`ffprobe` on `PATH` are always checked **first**; installer and `-full.zip` builds include fallback copies under `<exe_dir>\vendor\` (`avisynth\`, `ffms2\`, `ffmpeg\`) used only when not installed on the system.
+
 ## Maintainer Note
 
 The source files for this wiki live in [`wiki/`](https://github.com/Giorgi-Apriashvili/Fidelis/tree/main/wiki) on `main` and are synchronized to the GitHub Wiki automatically via `.github/workflows/wiki.yml`. Whenever a tool, metric, threshold, CLI option, or JSON field is added or changed, update the corresponding `wiki/*.md` pages in the same feature change.

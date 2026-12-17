@@ -24,8 +24,8 @@ Grades one or more candidate encodes against a single reference source in one pa
 | :--- | :--- | :--- |
 | `--json <file>` | off | Write full structured metrics, warnings, and up to 5 worst scene windows per encode to `<file>`. |
 | `--log [file]` | off | Write the human-readable report to `<source_dir>/<sourcename>_fidelis_check.log` (or `<file>`, or `<dir>/<sourcename>_fidelis_check.log` if a directory is given). Appends with a blank separator line if the file already exists. |
-| `--backend <auto\|vulkan\|cpu>` | `auto` | Select full Vulkan 1.3 GPU compute (planar color conversion, `CVVDP`, `SSIMULACRA2`, `GrainTexture`, `Butteraugli`, and `Banding` in `DEVICE_LOCAL` VRAM) + CPU decode/reduction, require Vulkan, or force pure CPU AVX2. On Windows systems without `vulkan-1.dll`, `auto` falls back cleanly to CPU AVX2. |
-| `--decoder <auto\|avs\|ffmpeg\|y4m>` | `auto` | Container decoding preference. `.avs` always uses native AviSynth+ C-API; `.y4m` uses the built-in Y4M reader; containers default to AviSynth+ `FFVideoSource` (`FFMS2`, reusing/caching `.ffindex` with in-memory read-only fallback), falling back to `L-SMASH`, `BestSource` (`cachemode=0`), and `FFmpeg Stream`. |
+| `--backend <auto\|vulkan\|cpu>` | `auto` | Select full Vulkan 1.3 GPU compute (planar color conversion, `CVVDP`, `SSIMULACRA2`, `GrainTexture`, `Butteraugli`, and `Banding` in `DEVICE_LOCAL` VRAM) + CPU decode/reduction, require Vulkan 1.3 (`vulkan`), or force pure CPU AVX2 (`cpu`). In `auto`, missing Vulkan 1.3 drivers or software/CPU Vulkan adapters (WARP, Lavapipe, SwiftShader) fall back to CPU AVX2; low-VRAM GPUs automatically step batch size down (`8 -> 4 -> 2 -> 1`) and fall back to CPU AVX2 with a `[WARN]` if `batch = 1` does not fit. |
+| `--decoder <auto\|avs\|ffmpeg\|y4m>` | `auto` | Container decoding preference. `.avs` always uses native AviSynth+ C-API; `.y4m` uses the built-in Y4M reader; containers default to AviSynth+ `FFVideoSource` (`FFMS2`, reusing/caching `.ffindex` with in-memory read-only fallback), falling back to `L-SMASH`, `BestSource` (`cachemode=0`), and `FFmpeg Stream`. System `AviSynth.dll`, user `plugins64+`, and `ffmpeg`/`ffprobe` on `PATH` are always checked first before falling back to bundled `<exe_dir>\vendor\` copies. |
 | `--start <frame>` | `0` | Zero-based starting source frame index. |
 | `--frames <count>` | all | Maximum number of sampled frames to evaluate (`0` = all remaining frames). |
 | `--every <stride>` | `1` | Frame sampling stride (e.g., `--every 10` evaluates every 10th frame). Note: temporal grain refresh requires consecutive frames (`stride == 1`). |
@@ -116,6 +116,7 @@ Checks GitHub Releases for newer versions and verifies downloads with Windows CN
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Success (including `fidelis update` when already up to date or updated cleanly). |
-| `1` | Runtime error (file not found, decoder failure, pre-flight resolution/scaling mismatch, or log/JSON write failure). |
+| `1` | Runtime error (file not found, decoder failure, pre-flight duration/resolution/scaling mismatch, explicit `--backend vulkan` VRAM/TDR failure, or log/JSON write failure). |
 | `2` | Invalid command or CLI option syntax. |
+| `3` | Unsupported CPU hardware (missing required `AVX2 + FMA` instruction set support). |
 | `5` | `fidelis update` failed (network/API error, missing `SHA256SUMS.txt`, SHA-256 mismatch, concurrent update lock, or install rollback). |
