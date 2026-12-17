@@ -1,5 +1,7 @@
 #include "fidelis/grading/banding_analyzer.hpp"
 #include "fidelis/grading/conditional_reader_export.hpp"
+#include "fidelis/grading/dirty_lines_analyzer.hpp"
+#include "fidelis/grading/dirty_lines_export.hpp"
 #include "fidelis/grading/transparency_grader.hpp"
 #include "fidelis_test.hpp"
 
@@ -476,4 +478,85 @@ FIDELIS_TEST(banding_analyzer_and_grader_banding_integration) {
     std::filesystem::current_path(orig_cwd);
     std::filesystem::remove_all(tmp_dir);
   }
+}
+
+FIDELIS_TEST(dirty_lines_session_and_avisynth_slot_exports) {
+  class SyntheticBorderSource final : public IVideoSource {
+   public:
+    SyntheticBorderSource(int w, int h, int frames, int dirty_mode) : mode_(dirty_mode) {
+      meta_.width = w; meta_.height = h; meta_.num_frames = frames;
+      meta_.fps_num = 24; meta_.fps_den = 1;
+      meta_.format = PixelFormat::YUV420; meta_.sample_type = SampleType::UInt8;
+      meta_.bit_depth = 8; meta_.matrix = ColorMatrix::BT709;
+      meta_.transfer = ColorTransfer::BT709; meta_.range = ColorRange::Limited;
+    }
+    const VideoMetadata& metadata() const noexcept override { return meta_; }
+    bool is_random_access() const noexcept override { return true; }
+    std::string backend_description() const override { return "SyntheticBorder"; }
+    std::expected<void, std::string> read_frame(int idx, PlanarFrame& out) override {
+      out.allocate(meta_.width, meta_.height, meta_.format, meta_.sample_type, meta_.bit_depth);
+      const int w = meta_.width, h = meta_.height;
+      for (int y = 0; y < h; ++y) {
+        uint8_t* row = out.data(0) + y * out.stride(0);
+        for (int x = 0; x < w; ++x) {
+          float yv = 115.0f + 45.0f * static_cast<float>(x) / w;
+          if (mode_ == 1 && idx >= 4 && idx <= 9) {
+            if (y == 0 || y == h - 1) yv = 62.0f;
+          } else if (mode_ == 1 && idx >= 14 && idx <= 19) {
+            if (y == h - 1) yv = 16.0f;  // dead bottom line on scene 2
+          }
+          row[x] = static_cast<uint8_t>(std::clamp(std::lround(yv), 16L, 235L));
+        }
+      }
+      for (int p = 1; p <= 2; ++p)
+        for (int y = 0; y < out.plane_height(p); ++y)
+          std::fill_n(out.data(p) + y * out.stride(p), out.plane_width(p), uint8_t{128});
+      return {};
+    }
+   private:
+    VideoMetadata meta_;
+    int mode_;
+  };
+
+  SyntheticBorderSource clean_src(320, 180, 24, 0);
+  SyntheticBorderSource dirty_src(320, 180, 24, 1);
+  DirtyLinesOptions opts;
+  opts.backend = ComputeBackendPref::Auto;
+  opts.keep_frame_trace = true;
+  auto res = analyze_dirty_lines({{"dirty.avs", &dirty_src}, {"fixed.avs", &clean_src}}, opts);
+  REQUIRE(res.has_value());
+  REQUIRE(res->reports.size() == 2);
+  REQUIRE(res->reports[0].input_path == "fixed.avs");
+  REQUIRE(res->reports[0].cleanliness_score >= 98.0);
+  REQUIRE(res->reports[0].dirty_ranges.empty());
+
+  const auto& dr = res->reports[1];
+  REQUIRE(dr.input_path == "dirty.avs");
+  REQUIRE(dr.cleanliness_score < 90.0);
+  REQUIRE(dr.dirty_ranges.size() >= 2);
+  REQUIRE(dr.repair_slots.size() >= 2);
+  REQUIRE(!dr.is_global_uniform_fix);
+
+  DirtyLinesCrConfig cf;
+  cf.preset = EdgeRepairPreset::ContinuityFixer;
+  const std::string sn_cf = format_lines_avisynth_snippet(dr, cf, "dirty_cr.txt");
+  REQUIRE(sn_cf.find("ContinuityFixer(") != std::string::npos);
+  REQUIRE(sn_cf.find("FillMargins(") != std::string::npos);
+  REQUIRE(sn_cf.find("ConditionalSelect(\"dl\", last") != std::string::npos);
+
+  cf.preset = EdgeRepairPreset::BalanceBorders;
+  const std::string sn_bb = format_lines_avisynth_snippet(dr, cf, "dirty_cr.txt");
+  REQUIRE(sn_bb.find("BalanceBorders(") != std::string::npos);
+
+  const std::string cr = format_lines_conditional_reader_text(dr, *res, cf, "dirty_cr.txt");
+  REQUIRE(cr.find("Type int\nDefault 0\n") != std::string::npos);
+  REQUIRE(cr.find("R ") != std::string::npos);
+
+  const std::string rep_txt = format_lines_human_report(*res, EdgeRepairPreset::ContinuityFixer, "2026-12-17 00:00:00");
+  REQUIRE(rep_txt.find("Dirty-Lines Analysis") != std::string::npos);
+  const std::string js = format_lines_json(*res, EdgeRepairPreset::ContinuityFixer, true);
+  REQUIRE(js.find("\"tool\": \"lines\"") != std::string::npos);
+  REQUIRE(js.find("\"repair_slots\":") != std::string::npos);
+  const std::string csv = format_lines_trace_csv(*res);
+  REQUIRE(csv.find("input,frame,timestamp_sec") != std::string::npos);
 }
