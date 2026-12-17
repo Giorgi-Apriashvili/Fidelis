@@ -91,7 +91,7 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
   // Realistic pre-encode AviSynth+ script cropping source MKV
   {
     std::ofstream avs(src_avs);
-    avs << "BSSource(\"" << src_mkv.filename().string() << "\", cachemode=0)\n";
+    avs << "FFVideoSource(\"" << src_mkv.filename().string() << "\")\n";
     avs << "Crop(0, 24, -0, -24)\n";
   }
 
@@ -100,7 +100,7 @@ FIDELIS_TEST(cli_e2e_avs_source_vs_three_mkv_encodes_and_autocrop) {
   REQUIRE(rc_help == 0);
   for (char ch : out_help) REQUIRE(static_cast<unsigned char>(ch) < 128);
 
-  // 1. Test `fidelis info source.avs` (falls back to built-in ColorBarsHD + cropped MKV when BestSource is absent)
+  // 1. Test `fidelis info source.avs` (falls back to built-in ColorBarsHD + cropped MKV when FFVideoSource is absent)
   fs::path check_src = src_avs;
   auto [rc_info, out_info] = run_cmd_capture("\"" + cli.string() + "\" info \"" + src_avs.string() + "\"");
   if (rc_info == 0) {

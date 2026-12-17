@@ -30,6 +30,7 @@ const AvsLibrary& load_avisynth() {
     ok &= bind(out.set_working_dir, "avs_set_working_dir");
     ok &= bind(out.invoke, "avs_invoke");
     ok &= bind(out.take_clip, "avs_take_clip");
+    ok &= bind(out.set_to_clip, "avs_set_to_clip");
     ok &= bind(out.release_clip, "avs_release_clip");
     ok &= bind(out.release_value, "avs_release_value");
     ok &= bind(out.clip_get_error, "avs_clip_get_error");
@@ -191,13 +192,19 @@ std::expected<std::unique_ptr<IVideoSource>, std::string> finalize_clip(
   };
   if (!is_supported_planar(vi)) {
     AVS_Value arg;
-    arg.type = 'c';
-    arg.d.clip = clip;
-    AVS_Value conv = lib.invoke(env, "ConvertToPlanarRGB", arg, nullptr);
+    lib.set_to_clip(&arg, clip);
+    constexpr int kAvsCsYuv = 1 << 29;
+    const bool is_yuv_src = (vi->pixel_type & kAvsCsYuv) != 0;
+    AVS_Value conv = lib.invoke(env, is_yuv_src ? "ConvertToYUV422" : "ConvertToPlanarRGB", arg, nullptr);
+    if (!is_clip(conv)) {
+      lib.release_value(conv);
+      conv = lib.invoke(env, is_yuv_src ? "ConvertToYUV444" : "ConvertToYUV422", arg, nullptr);
+    }
     if (!is_clip(conv)) {
       lib.release_value(conv);
       conv = lib.invoke(env, "ConvertToYUV444", arg, nullptr);
     }
+    lib.release_value(arg);
     if (is_clip(conv)) {
       lib.release_clip(clip);
       clip = lib.take_clip(conv, env);
@@ -268,11 +275,12 @@ std::expected<std::unique_ptr<IVideoSource>, std::string> open_container_via_avs
     const char* label;
   };
   const PluginTry tries[] = {
-      {"BSSource", "cachemode", make_int(0), "AviSynth+ (BestSource)"},
+      {"FFVideoSource", nullptr, AVS_Value{}, "AviSynth+ (FFVideoSource)"},
+      {"FFVideoSource", "cache", make_bool(false), "AviSynth+ (FFVideoSource)"},
       {"LWLibavVideoSource", "cache", make_bool(false), "AviSynth+ (L-SMASH)"},
-      {"FFVideoSource", "cache", make_bool(false), "AviSynth+ (FFMS2)"},
+      {"BSSource", "cachemode", make_int(0), "AviSynth+ (BestSource)"},
   };
-  std::string last_err = "No AviSynth+ source filter (BSSource/LSMASH/FFMS2) succeeded";
+  std::string last_err = "No AviSynth+ source filter (FFVideoSource/LSMASH/BSSource) succeeded";
   for (const auto& t : tries) {
     AVS_ScriptEnvironment* env = lib.create_script_environment(AVS_INTERFACE_V6);
     if (!env) continue;
@@ -280,9 +288,14 @@ std::expected<std::unique_ptr<IVideoSource>, std::string> open_container_via_avs
       lib.delete_script_environment(env);
       continue;
     }
-    AVS_Value args[2] = {make_string(abs_str.c_str()), t.opt_val};
-    const char* names[2] = {nullptr, t.opt_name};
-    AVS_Value res = lib.invoke(env, t.fn, make_array(args, 2), names);
+    AVS_Value res;
+    if (t.opt_name == nullptr) {
+      res = lib.invoke(env, t.fn, make_string(abs_str.c_str()), nullptr);
+    } else {
+      AVS_Value args[2] = {make_string(abs_str.c_str()), t.opt_val};
+      const char* names[2] = {nullptr, t.opt_name};
+      res = lib.invoke(env, t.fn, make_array(args, 2), names);
+    }
     auto out = finalize_clip(env, res, t.label);
     if (out.has_value()) return out;
     last_err = out.error();

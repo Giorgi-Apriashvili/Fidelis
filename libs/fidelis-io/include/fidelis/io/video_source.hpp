@@ -32,4 +32,10 @@ class IVideoSource {
 [[nodiscard]] std::expected<std::unique_ptr<IVideoSource>, std::string> open_video_source(
     const std::filesystem::path& path, DecoderBackend backend = DecoderBackend::Auto);
 
+[[nodiscard]] std::expected<core::VideoMetadata, std::string> probe_video_metadata_fast(
+    const std::filesystem::path& path, DecoderBackend backend = DecoderBackend::Auto);
+
+[[nodiscard]] std::expected<std::unique_ptr<IVideoSource>, std::string> open_preview_video_source(
+    const std::filesystem::path& path, DecoderBackend backend = DecoderBackend::Auto);
+
 }  // namespace fidelis::io

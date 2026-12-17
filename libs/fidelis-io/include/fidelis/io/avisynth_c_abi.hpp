@@ -84,6 +84,7 @@ struct AvsLibrary {
   int (*set_working_dir)(AVS_ScriptEnvironment*, const char*) = nullptr;
   AVS_Value (*invoke)(AVS_ScriptEnvironment*, const char*, AVS_Value, const char**) = nullptr;
   AVS_Clip* (*take_clip)(AVS_Value, AVS_ScriptEnvironment*) = nullptr;
+  void (*set_to_clip)(AVS_Value*, AVS_Clip*) = nullptr;
   void (*release_clip)(AVS_Clip*) = nullptr;
   void (*release_value)(AVS_Value) = nullptr;
   const char* (*clip_get_error)(AVS_Clip*) = nullptr;

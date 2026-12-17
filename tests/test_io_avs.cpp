@@ -75,3 +75,48 @@ FIDELIS_TEST(avisynth_10bit_and_itu_frame_properties) {
   REQUIRE(yrow[0] >= 500 && yrow[0] <= 520);  // $80 << 2 = 512
   std::filesystem::remove(avs);
 }
+
+FIDELIS_TEST(avisynth_interleaved_rgb32_and_yuy2_auto_planar_conversion) {
+  REQUIRE(is_avisynth_available());
+  std::error_code ec;
+  const auto orig_cwd = std::filesystem::current_path(ec);
+
+  auto rgb_avs = write_temp_avs(
+      "rgb32_interleaved",
+      "BlankClip(length=4, width=64, height=48, color=$204080)\n");
+  {
+    auto src_res = open_avs_script(rgb_avs);
+    REQUIRE(src_res.has_value());
+    auto& src = **src_res;
+    const auto& m = src.metadata();
+    REQUIRE(m.width == 64);
+    REQUIRE(m.height == 48);
+    REQUIRE(m.format == PixelFormat::PlanarRGB);
+    REQUIRE(m.bit_depth == 8);
+    PlanarFrame f;
+    REQUIRE(src.read_frame(0, f).has_value());
+    REQUIRE(f.data(0)[0] == 0x20);
+    REQUIRE(f.data(1)[0] == 0x40);
+    REQUIRE(f.data(2)[0] == 0x80);
+  }
+
+  auto yuy2_avs = write_temp_avs(
+      "yuy2_interleaved",
+      "ColorBars(width=64, height=48, pixel_type=\"YUY2\")\nTrim(0, 3)\n");
+  {
+    auto src_res = open_avs_script(yuy2_avs);
+    REQUIRE(src_res.has_value());
+    auto& src = **src_res;
+    const auto& m = src.metadata();
+    REQUIRE(m.width == 64);
+    REQUIRE(m.height == 48);
+    REQUIRE(m.format == PixelFormat::YUV422);
+    REQUIRE(m.bit_depth == 8);
+    PlanarFrame f;
+    REQUIRE(src.read_frame(1, f).has_value());
+  }
+
+  if (!orig_cwd.empty()) std::filesystem::current_path(orig_cwd, ec);
+  std::filesystem::remove(rgb_avs, ec);
+  std::filesystem::remove(yuy2_avs, ec);
+}

@@ -84,21 +84,60 @@ FIDELIS_TEST(preflight_rejects_scaling_and_detects_frame_offset) {
     REQUIRE(align->encode_frame_offset == -1);
     REQUIRE(!align->warnings.empty());
   }
+  // Duration / frame-count mismatch (> 2 frames) must fail cleanly; <= 2 frames warns
+  auto short_p = write_synthetic_y4m("enc_short", 320, 240, 4, 0, 0, 0, 1);
+  auto minor_p = write_synthetic_y4m("enc_minor", 320, 240, 9, 0, 0, 0, 1);
+  {
+    auto s = open_video_source(src_p);
+    auto shrt = open_video_source(short_p);
+    auto align = run_preflight_alignment(**s, **shrt);
+    REQUIRE(!align.has_value());
+    REQUIRE(align.error().find("duration mismatch") != std::string::npos);
+
+    auto mnr = open_video_source(minor_p);
+    auto al_ok = run_preflight_alignment(**s, **mnr);
+    REQUIRE(al_ok.has_value());
+    REQUIRE(!al_ok->warnings.empty());
+  }
   std::filesystem::remove(src_p);
   std::filesystem::remove(bad_p);
   std::filesystem::remove(sh_p);
+  std::filesystem::remove(short_p);
+  std::filesystem::remove(minor_p);
 }
 
 FIDELIS_TEST(mkv_container_decode_auto_and_ffmpeg_fallback) {
   auto y4m = write_synthetic_y4m("mkv_in", 160, 96, 8, 0, 0, 0);
   auto mkv = std::filesystem::temp_directory_path() / "fidelis_t_out.mkv";
+  auto idx = mkv;
+  idx += ".ffindex";
+  std::error_code ec;
+  std::filesystem::remove(idx, ec);
+
   std::string cmd = "ffmpeg -y -v error -i \"" + y4m.string() +
                     "\" -c:v libx264 -crf 10 -pix_fmt yuv420p \"" + mkv.string() + "\"";
   REQUIRE(std::system(cmd.c_str()) == 0);
 
+  bool has_ffvideosource = false;
+  if (is_avisynth_available()) {
+    const auto orig_cwd = std::filesystem::current_path(ec);
+    const auto probe_avs = std::filesystem::temp_directory_path() / "fidelis_t_probe_ffms.avs";
+    {
+      std::ofstream ofs(probe_avs);
+      ofs << "Assert(FunctionExists(\"FFVideoSource\"))\nBlankClip(length=1, pixel_type=\"YV12\")\n";
+    }
+    has_ffvideosource = open_avs_script(probe_avs).has_value();
+    if (!orig_cwd.empty()) std::filesystem::current_path(orig_cwd, ec);
+    std::filesystem::remove(probe_avs, ec);
+  }
+
   {
     auto auto_src = open_video_source(mkv, DecoderBackend::Auto);
     REQUIRE(auto_src.has_value());
+    if (has_ffvideosource) {
+      REQUIRE((*auto_src)->backend_description() == "AviSynth+ (FFVideoSource)");
+      REQUIRE(std::filesystem::exists(idx));
+    }
     REQUIRE((*auto_src)->metadata().width == 160);
     REQUIRE((*auto_src)->metadata().height == 96);
     PlanarFrame f_auto, f_ff;
@@ -109,6 +148,7 @@ FIDELIS_TEST(mkv_container_decode_auto_and_ffmpeg_fallback) {
     REQUIRE((*ff_src)->read_frame(3, f_ff).has_value());
     REQUIRE(f_auto.data(0)[50] == f_ff.data(0)[50]);
   }
-  std::filesystem::remove(y4m);
-  std::filesystem::remove(mkv);
+  std::filesystem::remove(y4m, ec);
+  std::filesystem::remove(mkv, ec);
+  std::filesystem::remove(idx, ec);
 }

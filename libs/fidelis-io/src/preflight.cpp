@@ -72,9 +72,20 @@ std::expected<AlignmentResult, std::string> run_preflight_alignment(
   res.encode_crop = {0, 0, em.width, em.height};
   res.source_crop = {0, 0, sm.width, sm.height};
 
+  if (sm.fps() > 0.0 && em.fps() > 0.0 && std::fabs(sm.fps() - em.fps()) > 0.15) {
+    return std::unexpected(std::format(
+        "Frame rate mismatch: source is {:.3f} fps vs encode is {:.3f} fps", sm.fps(), em.fps()));
+  }
+  if (std::abs(sm.num_frames - em.num_frames) > 2) {
+    const double s_sec = sm.num_frames / std::max(1e-3, sm.fps());
+    const double e_sec = em.num_frames / std::max(1e-3, em.fps());
+    return std::unexpected(std::format(
+        "Clip duration mismatch: source has {} frames ({:.1f}s) vs encode has {} frames ({:.1f}s); cannot compare clips of different lengths",
+        sm.num_frames, s_sec, em.num_frames, e_sec));
+  }
   if (sm.num_frames != em.num_frames) {
     res.warnings.push_back(std::format(
-        "Frame count mismatch: source={} vs encode={} (comparing common prefix)",
+        "Minor frame count difference: source={} vs encode={} (within +/-2 frame alignment tolerance)",
         sm.num_frames, em.num_frames));
   }
   res.comparable_frames = std::min(sm.num_frames, em.num_frames);
