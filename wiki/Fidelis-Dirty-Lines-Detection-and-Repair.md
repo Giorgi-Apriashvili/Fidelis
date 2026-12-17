@@ -64,7 +64,7 @@ Spatial border bounds and segment statistics run identically on Vulkan 1.3 SPIR-
 2. **Segment-Wise Interior Continuity Prediction (`d = 0..3 px`)**:
    - Divides each active border (`Left`, `Top`, `Right`, `Bottom`) into `32 px` tangent segments (`>= 5.66x` random grain attenuation per segment).
    - Evaluates inward-to-outward (`d = 3 -> 0`) against an adaptive clean interior anchor `a` (initialized at `v = 4`, advancing outward to `d` when `|dl| < 0.72 + ctrl_luma`, `dc < 0.72 + ctrl_chroma`, and `dead_frac < 0.20`) so `2–4 px` flat dimmed or multi-row ringing borders are never masked by extrapolating from another dirty row.
-   - Combines an un-clamped (`±24 JND/px`) local parabolic continuation over `(a, a+1, a+2, a+3)` with a symmetric ordinary-least-squares (OLS) linear ramp fit across `v = 4..12` (when interior RMSE `< 1.35 + 0.22 * |slope|`) and a direct neighbor step-kink gate when `a == d + 1`. This tracks steep curved out-of-focus bokeh and 8-bit gradient staircases cleanly without masking multi-row flat dirty borders.
+   - Combines an un-clamped (`±24 JND/px`) local parabolic continuation over `(a, a+1, a+2, a+3)` with a symmetric ordinary-least-squares (OLS) linear ramp fit across `v = 4..12` (when interior RMSE `< 1.35 + 0.22 * |slope|`), a zero-order anchor continuity bound (`|residual| <= |arr[d] - arr[a]|`), and a direct neighbor step-kink gate when `a == d + 1`. This tracks steep curved out-of-focus bokeh, interior ridge crests near `v = 4`, and 8-bit gradient staircases cleanly without masking multi-row flat dirty borders.
    - Applies high-frequency Edge-CSF attenuation across `d = 0..3` (`{0.36, 0.42, 0.48, 0.52}` for luma and `{0.45, 0.50, 0.55, 0.58}` for chroma, with matching interior control baseline scaling) to match reduced human contrast sensitivity to narrow `1–4 px` border stripes compared with broad low-frequency banding.
 3. **Recoverable vs. Dead Scanline Classification**:
    - Measures pixel-level AC standard deviation ratio (`ac_ratio`), adjacent AC correlation (`ac_corr`), and studio-black blanked pixel fraction (`dead_frac`):
@@ -73,9 +73,9 @@ Spatial border bounds and segment statistics run identically on Vulkan 1.3 SPIR-
      - **4:2:0 chroma bleed / edge fringe**: dominant opponent chroma (`J_RG` / `J_BY`) discontinuity -> `ContinuityFixer` / `BalanceBorders`.
      - **Dead / blanked scanline**: flat black full-row or half-blanked broadcast/telecine scanline (`ac_ratio < 0.22`) -> `FillMargins` or extra `mod2` `Crop`.
 4. **Three-Layer False-Positive Defenses**:
-   - **Across-border signed net mean & span coherence**: Zero-mean 35mm film grain cancels across segments; non-dead lines require `>= 48%` active border span and `>= 68%` sign coherence.
+   - **Across-border signed net mean & span coherence**: Zero-mean 35mm film grain cancels across segments; recoverable luma/chroma lines require `>= 48%` of active lit segments and `>= 24%` of the full active border length (`max(active_segs, 0.50 * total_segs)`), plus `>= 68%` sign coherence, preventing localized foreground objects on dark borders from triggering full-border defects.
    - **Interior control rows (`v = 6, 8, 10, 12`)**: Normalizes each segment against its own interior second-difference baseline (`1.35 * median_4`), suppressing Venetian blinds, stripes, and periodic textures.
-   - **Bidirectional within-shot temporal pinning**: Detects shot cuts from a `4x4` luma grid and checks full-shot consistency (`[shot_start .. shot_end]`), attenuating transient camera-pan/tilt crossings while preserving stationary border defects from the first frame to the last frame of each shot.
+   - **Bidirectional within-shot temporal pinning**: Detects shot cuts from a `4x4` luma grid and checks full-shot consistency (`[shot_start .. shot_end]`), attenuating transient camera-pan/tilt crossings, filtering isolated 1-frame non-dead mid-shot spikes, and preserving stationary border defects from the first frame to the last frame of each shot.
 
 ---
 

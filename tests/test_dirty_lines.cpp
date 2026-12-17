@@ -262,4 +262,31 @@ FIDELIS_TEST(dirty_lines_steep_curved_bokeh_and_dark_vignette_zero_fp) {
   REQUIRE(r_vig.frames[0].active_crop.width == 640);
   REQUIRE(!r_vig.has_matte_bars);
   REQUIRE(r_vig.ranges.empty());
+
+  // 3) Localized diagonal bright beam crossing a mostly dark Left border (20% height, crest peaking at x=4)
+  std::vector<color::Image3F> beam;
+  for (int i = 0; i < 6; ++i) {
+    color::Image3F img;
+    img.allocate(320, 480);
+    for (int y = 0; y < 480; ++y) {
+      const bool in_band = (y >= 192 && y < 288);  // 96px = 20% of Left edge
+      for (int x = 0; x < 320; ++x) {
+        float val = 0.0f;
+        if (in_band) {
+          const float d = static_cast<float>(x) - 4.0f;
+          // Smooth ridge peaking at x=4 (~0.12 linear), rolling off to ~0.045 at x=0 and ~0.08 at x=8
+          val = (x <= 4) ? (0.045f + 0.075f * std::exp(-(d * d) / 10.0f))
+                         : (0.065f + 0.055f * std::exp(-(d * d) / 14.0f));
+        } else if (x >= 100 && x < 220) {
+          val = 0.14f;  // lit center cabin spanning full height (no top/bottom matte bars)
+        }
+        img.row(0, y)[x] = img.row(1, y)[x] = img.row(2, y)[x] = val;
+      }
+    }
+    beam.push_back(std::move(img));
+  }
+  auto r_beam = run_seq(beam, cfg);
+  REQUIRE(r_beam.ranges.empty());
+  REQUIRE(r_beam.edges[0].dominant_depth_px == 0);
+  REQUIRE(r_beam.frames[0].edge_depth_px[0] == 0);
 }

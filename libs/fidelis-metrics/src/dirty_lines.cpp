@@ -274,6 +274,8 @@ void compute_dirty_lines_segments_cpu(const color::Image3F& linear_rgb,
           const float dl_ols = mL[d] - (mL_i + static_cast<float>(8 - d) * sL_i);
           if (std::fabs(dl_ols) < std::fabs(dl_loc)) dl_loc = dl_ols;
         }
+        const float dl_flat = mL[d] - mL[a];
+        if (std::fabs(dl_flat) < std::fabs(dl_loc)) dl_loc = dl_flat;
         dl_loc = step_kink(mL, dl_loc);
         st.dl[d] = dl_loc * kEdgeCsfL[d];
 
@@ -283,6 +285,9 @@ void compute_dirty_lines_segments_cpu(const color::Image3F& linear_rgb,
           const float db_ols = mBY[d] - (mB_i + static_cast<float>(8 - d) * sB_i);
           if (std::hypot(dr_ols, db_ols) < std::hypot(dr_loc, db_loc)) { dr_loc = dr_ols; db_loc = db_ols; }
         }
+        const float dr_flat = mRG[d] - mRG[a];
+        const float db_flat = mBY[d] - mBY[a];
+        if (std::hypot(dr_flat, db_flat) < std::hypot(dr_loc, db_loc)) { dr_loc = dr_flat; db_loc = db_flat; }
         dr_loc = step_kink(mRG, dr_loc);
         db_loc = step_kink(mBY, db_loc);
         st.dc[d] = std::hypot(dr_loc, db_loc) * kEdgeCsfC[d];

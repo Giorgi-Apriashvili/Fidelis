@@ -172,6 +172,7 @@ DirtyFrameRaw reduce_dirty_frame_raw(const DirtyFrameBounds& bounds,
       }
 
       const double inv_act = 1.0 / static_cast<double>(active_n);
+      const double inv_span = 1.0 / std::max(static_cast<double>(active_n), 0.50 * static_cast<double>(nsegs));
       const double dead_span = static_cast<double>(dead_n) * inv_act;
       const double dead_run_frac = static_cast<double>(max_dead_run) * inv_act;
       if (dead_span >= 0.40 || (d == 0 && dead_run_frac >= 0.22 && max_dead_run >= 2)) {
@@ -181,7 +182,7 @@ DirtyFrameRaw reduce_dirty_frame_raw(const DirtyFrameBounds& bounds,
       }
 
       const int dom_n = std::max(pos_n, neg_n);
-      const double dom_span = static_cast<double>(dom_n) * inv_act;
+      const double dom_span = static_cast<double>(dom_n) * inv_span;
       const double sign_coh = static_cast<double>(dom_n) / static_cast<double>(std::max(1, pos_n + neg_n));
       const double net_l = dl_signed_sum * inv_act;
       const double ctrl_mean = ctrl_l_sum * inv_act;
@@ -195,7 +196,7 @@ DirtyFrameRaw reduce_dirty_frame_raw(const DirtyFrameBounds& bounds,
         out.depth_span[e][d] = std::max(out.depth_span[e][d], static_cast<float>(dom_span));
       }
 
-      const double ch_span = static_cast<double>(ch_n) * inv_act;
+      const double ch_span = static_cast<double>(ch_n) * inv_span;
       if (ch_span >= 0.48) {
         out.depth_chroma[e][d] = static_cast<float>(ch_sum / static_cast<double>(ch_n));
         out.depth_span[e][d] = std::max(out.depth_span[e][d], static_cast<float>(ch_span));
@@ -398,7 +399,7 @@ DirtyLinesSequenceSummary finalize_dirty_lines_sequence(const std::vector<int>& 
       for (int d = 0; d < 4; ++d) {
         int act_f = 0, pos_f = 0, neg_f = 0, ch_f = 0, dead_f = 0;
         for (size_t i = s0; i < s1; ++i) {
-          if (raw[i].bounds.is_dark_fade || !edge_matches(i, e) || raw[i].edge_active_frac[e] < 0.25f) continue;
+          if (raw[i].bounds.is_dark_fade || !edge_matches(i, e) || raw[i].edge_active_frac[e] < 0.15f) continue;
           ++act_f;
           if (raw[i].depth_luma[e][d] >= threshold_jnd * 0.7) ++pos_f;
           else if (raw[i].depth_luma[e][d] <= -threshold_jnd * 0.7) ++neg_f;
@@ -551,6 +552,9 @@ DirtyLinesSequenceSummary finalize_dirty_lines_sequence(const std::vector<int>& 
     }
     const size_t len = hi - lo + 1;
     if (n >= 16 && len < 4 && rg.peak_severity_jnd < 2.2 * threshold_jnd) continue;
+    const bool cut_bounded = (lo == 0 || seq.frames[lo].is_scene_cut) &&
+                             (hi + 1 >= n || seq.frames[hi + 1].is_scene_cut);
+    if (n >= 8 && len == 1 && !cut_bounded && !rg.has_dead_edge) continue;
     rg.mean_severity_jnd = sev_sum / static_cast<double>(len);
     rg.range_score = map_dirty_lines_score(rg.mean_severity_jnd);
     for (int e = 0; e < 4; ++e) {

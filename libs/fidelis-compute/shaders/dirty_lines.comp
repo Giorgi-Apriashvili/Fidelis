@@ -228,6 +228,8 @@ void main() {
       float dl_ols = mL[d] - (mL_i + float(8 - d) * sL_i);
       if (abs(dl_ols) < abs(dl_loc)) dl_loc = dl_ols;
     }
+    float dl_flat = mL[d] - mL[a];
+    if (abs(dl_flat) < abs(dl_loc)) dl_loc = dl_flat;
     if (a == d + 1) dl_loc = step_kink(mL[d], mL[d + 1], mL[d + 2], dl_loc);
     st.dl[d] = dl_loc * kEdgeCsfL[d];
 
@@ -237,6 +239,8 @@ void main() {
       float db_ols = mBY[d] - (mB_i + float(8 - d) * sB_i);
       if (length(vec2(dr_ols, db_ols)) < length(vec2(dr_loc, db_loc))) { dr_loc = dr_ols; db_loc = db_ols; }
     }
+    float dr_flat = mRG[d] - mRG[a], db_flat = mBY[d] - mBY[a];
+    if (length(vec2(dr_flat, db_flat)) < length(vec2(dr_loc, db_loc))) { dr_loc = dr_flat; db_loc = db_flat; }
     if (a == d + 1) {
       dr_loc = step_kink(mRG[d], mRG[d + 1], mRG[d + 2], dr_loc);
       db_loc = step_kink(mBY[d], mBY[d + 1], mBY[d + 2], db_loc);
