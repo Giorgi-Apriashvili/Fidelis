@@ -1,3 +1,4 @@
+#include "fidelis/core/hardware_check.hpp"
 #include "fidelis/core/thread_pool.hpp"
 #include "fidelis/core/types.hpp"
 #include "fidelis_test.hpp"
@@ -87,4 +88,12 @@ FIDELIS_TEST(thread_pool_parallel_for_and_exceptions) {
     caught = true;
   }
   REQUIRE(caught);
+}
+
+FIDELIS_TEST(cpu_avx2_fma_hardware_guard) {
+  REQUIRE(cpu_supports_avx2_fma());
+  const std::string msg = unsupported_cpu_message();
+  REQUIRE(msg.find("AVX2") != std::string::npos);
+  REQUIRE(msg.find("FMA") != std::string::npos);
+  for (char ch : msg) REQUIRE(static_cast<unsigned char>(ch) < 128);
 }

@@ -1,4 +1,5 @@
 #include "gui_app.hpp"
+#include "fidelis/core/hardware_check.hpp"
 #include "fidelis/core/update.hpp"
 
 #include <windows.h>
@@ -9,6 +10,7 @@
 #include <vector>
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nCmdShow) {
+  fidelis::core::verify_cpu_or_exit();
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   fidelis::core::update::clean_up_at_start();
 

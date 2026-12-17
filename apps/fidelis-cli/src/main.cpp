@@ -3,6 +3,7 @@
 #include "json_writer.hpp"
 
 #include "fidelis/color/color_pipeline.hpp"
+#include "fidelis/core/hardware_check.hpp"
 #include "fidelis/core/update.hpp"
 #include "fidelis/io/video_source.hpp"
 #include "fidelis/metrics/grain_texture.hpp"
@@ -268,6 +269,7 @@ int run_gui(const cli::ParsedArgs& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  core::verify_cpu_or_exit();
 #ifdef _WIN32
   SetConsoleOutputCP(CP_UTF8);
   SetConsoleCP(CP_UTF8);
