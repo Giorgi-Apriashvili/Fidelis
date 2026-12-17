@@ -25,6 +25,7 @@ set(BUMASK_SPV_INC "${SHADER_OUT_DIR}/butteraugli_mask_spv.inc")
 set(BUEVAL_SPV_INC "${SHADER_OUT_DIR}/butteraugli_eval_spv.inc")
 set(BJND_SPV_INC "${SHADER_OUT_DIR}/banding_jnd_spv.inc")
 set(BEVAL_SPV_INC "${SHADER_OUT_DIR}/banding_eval_spv.inc")
+set(DLINES_SPV_INC "${SHADER_OUT_DIR}/dirty_lines_spv.inc")
 
 fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/xyb_transform.comp" "${XYB_SPV_INC}")
 fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/tile_metrics.comp" "${TILE_SPV_INC}")
@@ -41,6 +42,7 @@ fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/butteraugli_mask.com
 fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/butteraugli_eval.comp" "${BUEVAL_SPV_INC}")
 fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/banding_jnd.comp" "${BJND_SPV_INC}")
 fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/banding_eval.comp" "${BEVAL_SPV_INC}")
+fidelis_compile_shader("${CMAKE_CURRENT_SOURCE_DIR}/shaders/dirty_lines.comp" "${DLINES_SPV_INC}")
 
 add_library(fidelis-compute STATIC
   src/vulkan_engine.cpp
@@ -49,6 +51,7 @@ add_library(fidelis-compute STATIC
   src/vulkan_full_banding.cpp
   src/vulkan_full_pipeline.cpp
   src/vulkan_banding_pipeline.cpp
+  src/vulkan_dirty_lines_pipeline.cpp
   "${XYB_SPV_INC}"
   "${TILE_SPV_INC}"
   "${DOWN2X_SPV_INC}"
@@ -63,7 +66,8 @@ add_library(fidelis-compute STATIC
   "${BUMASK_SPV_INC}"
   "${BUEVAL_SPV_INC}"
   "${BJND_SPV_INC}"
-  "${BEVAL_SPV_INC}")
+  "${BEVAL_SPV_INC}"
+  "${DLINES_SPV_INC}")
 target_include_directories(fidelis-compute PUBLIC include PRIVATE "${SHADER_OUT_DIR}")
 target_link_libraries(fidelis-compute PUBLIC fidelis-metrics Vulkan::Vulkan)
 if(WIN32)

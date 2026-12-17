@@ -1,4 +1,5 @@
 #include "fidelis/compute/vulkan_banding_pipeline.hpp"
+#include "fidelis/compute/vulkan_dirty_lines_pipeline.hpp"
 #include "fidelis/compute/vulkan_engine.hpp"
 #include "fidelis/compute/vulkan_full_pipeline.hpp"
 #include "fidelis/core/thread_pool.hpp"
@@ -523,4 +524,117 @@ FIDELIS_TEST(vulkan_software_adapter_filter_and_adaptive_vram_stepdown) {
   // 4. Restoring unlimited budget re-enables full batch=8 cleanly
   full->set_vram_budget_override_for_test(0);
   REQUIRE(full->reserve_for_stream(w, h, 8, 1, raw_bytes) == 8);
+
+  // 5. Dirty-lines pipeline adaptive VRAM step-down & OOM diagnostic
+  auto dlp = VulkanDirtyLinesPipeline::try_create(false);
+  REQUIRE(dlp && dlp->is_available());
+  REQUIRE(dlp->reserve_for_stream(w, h, 8, raw_bytes) == 8);
+  dlp->set_vram_budget_override_for_test(8ULL << 20);
+  const int stepped_dl = dlp->reserve_for_stream(w, h, 8, raw_bytes);
+  REQUIRE(stepped_dl >= 1 && stepped_dl < 8);
+  REQUIRE(dlp->last_error_status() == GpuEvalStatus::Ok);
+  dlp->set_vram_budget_override_for_test(1024);
+  REQUIRE(dlp->reserve_for_stream(w, h, 8, raw_bytes) == 0);
+  REQUIRE(dlp->last_error_status() == GpuEvalStatus::OutOfVram);
+  dlp->set_vram_budget_override_for_test(0);
+  REQUIRE(dlp->reserve_for_stream(w, h, 8, raw_bytes) == 8);
+}
+
+FIDELIS_TEST(vulkan_dirty_lines_pipeline_parity) {
+  auto dlp = VulkanDirtyLinesPipeline::try_create(false);
+  if (!dlp || !dlp->is_available()) {
+    std::cout << "  [SKIP] No hardware Vulkan 1.3 GPU available on this host\n";
+    return;
+  }
+
+  auto make_clip = [](int w, int h, int nframes, fidelis::core::PixelFormat fmt,
+                      fidelis::core::SampleType st, int bits, int mode) {
+    std::vector<fidelis::core::PlanarFrame> frames(static_cast<size_t>(nframes));
+    const float maxv = static_cast<float>((1 << bits) - 1);
+    const bool is_rgb = (fmt == fidelis::core::PixelFormat::PlanarRGB);
+    for (int f = 0; f < nframes; ++f) {
+      frames[static_cast<size_t>(f)].allocate(w, h, fmt, st, bits);
+      auto& fr = frames[static_cast<size_t>(f)];
+      const int cw = fr.plane_width(1), ch = fr.plane_height(1);
+      for (int y = 0; y < h; ++y) {
+        const bool matte = (mode == 4) && (y < 24 || y >= h - 24);
+        for (int x = 0; x < w; ++x) {
+          float yv = matte ? 0.0f : (0.35f + 0.18f * static_cast<float>(x) / w + 0.05f * std::sin(x * 0.06f));
+          if (mode == 1 && (y == 0 || y == h - 1)) yv *= 0.65f;
+          if (mode == 2 && y == 0) yv = std::min(0.95f, yv * 1.35f + 0.08f);
+          if (mode == 2 && y == 1) yv *= 0.78f;
+          if (mode == 3 && y == h - 1) yv = 0.0f;
+          if (mode == 4 && y == 24) yv *= 0.62f;
+          if (is_rgb) {
+            const float r = std::clamp(yv, 0.0f, 1.0f);
+            for (int p = 0; p < 3; ++p) {
+              fr.data(p)[static_cast<size_t>(y) * fr.stride(p) + static_cast<size_t>(x)] =
+                  static_cast<uint8_t>(std::lround(r * 255.0f));
+            }
+          } else {
+            const float yn = 16.0f / 255.0f + (219.0f / 255.0f) * std::clamp(yv, 0.0f, 1.0f);
+            uint8_t* row = fr.data(0) + static_cast<size_t>(y) * fr.stride(0);
+            if (st == fidelis::core::SampleType::UInt8) row[x] = static_cast<uint8_t>(std::lround(yn * 255.0f));
+            else reinterpret_cast<uint16_t*>(row)[x] = static_cast<uint16_t>(std::lround(yn * maxv));
+          }
+        }
+      }
+      if (!is_rgb) {
+        for (int p = 1; p < 3; ++p) {
+          for (int y = 0; y < ch; ++y) {
+            uint8_t* row = fr.data(p) + static_cast<size_t>(y) * fr.stride(p);
+            for (int x = 0; x < cw; ++x) {
+              if (st == fidelis::core::SampleType::UInt8) row[x] = 128;
+              else reinterpret_cast<uint16_t*>(row)[x] = static_cast<uint16_t>(1 << (bits - 1));
+            }
+          }
+        }
+      }
+    }
+    return frames;
+  };
+
+  fidelis::core::ThreadPool pool(4);
+  fidelis::metrics::DirtyLinesConfig cfg;
+  for (int mode : {0, 1, 2, 3, 4}) {
+    const auto fmt = (mode == 2) ? fidelis::core::PixelFormat::PlanarRGB : fidelis::core::PixelFormat::YUV420;
+    const auto st = (mode == 1) ? fidelis::core::SampleType::UInt16 : fidelis::core::SampleType::UInt8;
+    const int bits = (mode == 1) ? 10 : 8;
+    const int w = 320, h = 180, nf = 6;
+    fidelis::core::VideoMetadata meta;
+    meta.width = w; meta.height = h; meta.num_frames = nf;
+    meta.fps_num = 24; meta.fps_den = 1; meta.format = fmt; meta.sample_type = st; meta.bit_depth = bits;
+    meta.matrix = (fmt == fidelis::core::PixelFormat::PlanarRGB) ? fidelis::core::ColorMatrix::IdentityRGB
+                                                                 : fidelis::core::ColorMatrix::BT709;
+    meta.transfer = fidelis::core::ColorTransfer::BT709;
+    meta.range = (fmt == fidelis::core::PixelFormat::PlanarRGB) ? fidelis::core::ColorRange::Full
+                                                                : fidelis::core::ColorRange::Limited;
+
+    auto clip = make_clip(w, h, nf, fmt, st, bits, mode);
+    std::vector<fidelis::metrics::DirtyFrameRaw> gpu_raw, cpu_raw;
+    REQUIRE(dlp->evaluate_batch(nf, clip, meta, cfg, pool, gpu_raw));
+    fidelis::metrics::DirtyLinesScratch sc;
+    const float jb = fidelis::metrics::barten_jnd_black_floor(cfg.black_nits);
+    std::vector<int> idx;
+    for (int i = 0; i < nf; ++i) {
+      Image3F rgb;
+      convert_to_linear_rgb(clip[static_cast<size_t>(i)], meta, rgb);
+      fidelis::metrics::DirtyFrameBounds b{};
+      std::array<float, 16> g{};
+      int ms = 0;
+      fidelis::metrics::compute_dirty_lines_segments_cpu(rgb, cfg, sc, b, g, sc.segs, ms);
+      cpu_raw.push_back(fidelis::metrics::reduce_dirty_frame_raw(b, g, sc.segs.data(), ms, jb));
+      idx.push_back(i);
+    }
+    auto sg = fidelis::metrics::finalize_dirty_lines_sequence(idx, gpu_raw, w, h, 24.0, cfg.range_threshold_jnd);
+    auto scpu = fidelis::metrics::finalize_dirty_lines_sequence(idx, cpu_raw, w, h, 24.0, cfg.range_threshold_jnd);
+    REQUIRE(sg.recommended_crop.y == scpu.recommended_crop.y);
+    REQUIRE(sg.recommended_crop.height == scpu.recommended_crop.height);
+    for (int i = 0; i < nf; ++i) {
+      REQUIRE_NEAR(sg.frames[static_cast<size_t>(i)].frame_severity_jnd,
+                   scpu.frames[static_cast<size_t>(i)].frame_severity_jnd, 0.08);
+      REQUIRE_NEAR(sg.frames[static_cast<size_t>(i)].cleanliness_score,
+                   scpu.frames[static_cast<size_t>(i)].cleanliness_score, 0.25);
+    }
+  }
 }
