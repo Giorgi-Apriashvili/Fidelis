@@ -30,6 +30,10 @@ add_executable(test_banding test_banding.cpp)
 target_link_libraries(test_banding PRIVATE fidelis-metrics)
 add_test(NAME test_banding COMMAND test_banding)
 
+add_executable(test_dirty_lines test_dirty_lines.cpp)
+target_link_libraries(test_dirty_lines PRIVATE fidelis-metrics)
+add_test(NAME test_dirty_lines COMMAND test_dirty_lines)
+
 add_executable(test_vulkan_compute test_vulkan_compute.cpp)
 target_link_libraries(test_vulkan_compute PRIVATE fidelis-compute fidelis-metrics)
 add_test(NAME test_vulkan_compute COMMAND test_vulkan_compute)
