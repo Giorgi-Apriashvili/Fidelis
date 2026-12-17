@@ -117,8 +117,22 @@ inline int dkl_slot_for(int total_prev, int b, int lag) noexcept {
   return 3 + (g - total_prev);
 }
 
+struct VramTracker {
+  VkDeviceSize max_ssbo_range = 0;
+  VkDeviceSize budget_bytes = 0;
+  VkDeviceSize used_dev_bytes = 0;
+};
+
+bool is_software_vulkan_device(const VkPhysicalDeviceProperties& props) noexcept;
+bool supports_fidelis_vulkan_1_3(const VkPhysicalDeviceProperties& props) noexcept;
+int score_vulkan_queue(const VkPhysicalDeviceProperties& props,
+                       const VkQueueFamilyProperties& qf, bool allow_software) noexcept;
+std::string format_submit_wait_error(const std::string& dev_name, VkResult vr,
+                                     GpuEvalStatus& out_status);
+
 bool create_buffer(VkPhysicalDevice phys, VkDevice dev, VkDeviceSize bytes,
-                   VkBufferUsageFlags usage, bool device_local, GpuBuffer& out);
+                   VkBufferUsageFlags usage, bool device_local, GpuBuffer& out,
+                   VramTracker* tracker = nullptr);
 
 VkDeviceSize packed_planar_bytes(const core::PlanarFrame& f) noexcept;
 
@@ -160,7 +174,11 @@ struct VulkanFullPipeline::Impl {
   uint32_t q_family = 0;
   bool async_compute_queue = false;
   VkDeviceSize min_align = 256;
+  VkDeviceSize max_ssbo_range = 0;
+  VkDeviceSize vram_budget_override = 0;
   std::string dev_name;
+  GpuEvalStatus last_status = GpuEvalStatus::Ok;
+  std::string last_error;
 
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -255,7 +273,7 @@ struct VulkanFullPipeline::Impl {
   ~Impl();
   bool submit_and_wait();
   bool init_banding_pipelines();
-  bool ensure_banding_capacity(int w, int h, int new_cap);
+  bool ensure_banding_capacity(int w, int h, int new_cap, vkfull::VramTracker* tracker);
   bool ensure_capacity(int w, int h, int cap, int n_enc, VkDeviceSize raw_stride);
   void record_blur(VkDescriptorSet ds_h, VkDescriptorSet ds_v, uint32_t w, uint32_t h, float sigma,
                    uint32_t src_off = 0u, uint32_t dst_off = 0u);

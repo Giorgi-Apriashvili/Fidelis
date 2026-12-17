@@ -13,6 +13,7 @@
 #endif
 
 #include <algorithm>
+#include <format>
 #include <initializer_list>
 #include <stdexcept>
 #include <utility>
@@ -49,7 +50,11 @@ struct VulkanBandingPipeline::Impl {
   uint32_t q_family = 0;
   bool async_compute_queue = false;
   VkDeviceSize min_align = 256;
+  VkDeviceSize max_ssbo_range = 0;
+  VkDeviceSize vram_budget_override = 0;
   std::string dev_name;
+  GpuEvalStatus last_status = GpuEvalStatus::Ok;
+  std::string last_error;
 
   VkCommandPool cmd_pool = VK_NULL_HANDLE;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -125,8 +130,19 @@ struct VulkanBandingPipeline::Impl {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
-    return vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ULL) == VK_SUCCESS;
+    VkResult vr = vkQueueSubmit(queue, 1, &si, fence);
+    if (vr != VK_SUCCESS) {
+      last_error = format_submit_wait_error(dev_name, vr, last_status);
+      return false;
+    }
+    vr = vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ULL);
+    if (vr != VK_SUCCESS) {
+      last_error = format_submit_wait_error(dev_name, vr, last_status);
+      return false;
+    }
+    last_status = GpuEvalStatus::Ok;
+    last_error.clear();
+    return true;
   }
 
   void record_blur(VkDescriptorSet ds_h, VkDescriptorSet ds_v, uint32_t w, uint32_t h,
@@ -190,20 +206,31 @@ struct VulkanBandingPipeline::Impl {
     const VkBufferUsageFlags stg_u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const VkBufferUsageFlags dev_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-    if (!create_buffer(phys, device, tot_raw, stg_u, false, stg_raw) ||
-        !create_buffer(phys, device, tot_tiles, stg_u, false, stg_ref_tiles) ||
-        !create_buffer(phys, device, tot_tiles, stg_u, false, stg_in_tiles) ||
-        !create_buffer(phys, device, tot_raw, dev_u, true, dev_raw) ||
-        !create_buffer(phys, device, img_stride * new_cap, dev_u, true, dev_rgb) ||
-        !create_buffer(phys, device, img_stride, dev_u, true, dev_dkl_dummy) ||
-        !create_buffer(phys, device, plane_bytes * 3, dev_u, true, dev_jraw) ||
-        !create_buffer(phys, device, plane_bytes, dev_u, true, dev_nits) ||
-        !create_buffer(phys, device, plane_bytes, dev_u, true, dev_blur_tmp) ||
-        !create_buffer(phys, device, ds_stride, dev_u, true, dev_ds) ||
-        !create_buffer(phys, device, tot_tiles, dev_u, true, dev_ref_tiles) ||
-        !create_buffer(phys, device, tot_tiles, dev_u, true, dev_in_tiles)) {
+    VramTracker trk{max_ssbo_range, vram_budget_override, 0};
+    auto fail_oom = [&]() {
+      destroy_buffers();
+      alloc_w = alloc_h = alloc_cap = 0;
+      alloc_raw_stride = 0;
+      last_status = GpuEvalStatus::OutOfVram;
+      last_error = std::format(
+          "Insufficient GPU VRAM on '{}' for {}x{} (batch={}); retry with --backend cpu",
+          dev_name, w, h, new_cap);
       return false;
+    };
+
+    if (!create_buffer(phys, device, tot_raw, stg_u, false, stg_raw, &trk) ||
+        !create_buffer(phys, device, tot_tiles, stg_u, false, stg_ref_tiles, &trk) ||
+        !create_buffer(phys, device, tot_tiles, stg_u, false, stg_in_tiles, &trk) ||
+        !create_buffer(phys, device, tot_raw, dev_u, true, dev_raw, &trk) ||
+        !create_buffer(phys, device, img_stride * new_cap, dev_u, true, dev_rgb, &trk) ||
+        !create_buffer(phys, device, img_stride, dev_u, true, dev_dkl_dummy, &trk) ||
+        !create_buffer(phys, device, plane_bytes * 3, dev_u, true, dev_jraw, &trk) ||
+        !create_buffer(phys, device, plane_bytes, dev_u, true, dev_nits, &trk) ||
+        !create_buffer(phys, device, plane_bytes, dev_u, true, dev_blur_tmp, &trk) ||
+        !create_buffer(phys, device, ds_stride, dev_u, true, dev_ds, &trk) ||
+        !create_buffer(phys, device, tot_tiles, dev_u, true, dev_ref_tiles, &trk) ||
+        !create_buffer(phys, device, tot_tiles, dev_u, true, dev_in_tiles, &trk)) {
+      return fail_oom();
     }
     for (int s = 0; s < 4; ++s) {
       VkDeviceSize min_cells = (s == 1)
@@ -211,7 +238,7 @@ struct VulkanBandingPipeline::Impl {
                                    : 0;
       VkDeviceSize floats = std::max(static_cast<VkDeviceSize>(sw[s]) * sh[s] * 3, min_cells);
       const VkDeviceSize sb = std::max<VkDeviceSize>(256, align_up(floats * sizeof(float), min_align));
-      if (!create_buffer(phys, device, sb, dev_u, true, dev_s[s])) return false;
+      if (!create_buffer(phys, device, sb, dev_u, true, dev_s[s], &trk)) return fail_oom();
     }
 
     auto bind_static = [&](VkDescriptorSet ds, std::initializer_list<VkBuffer> bufs) {
@@ -250,6 +277,8 @@ struct VulkanBandingPipeline::Impl {
                              dev_s[2].buf, dev_s[3].buf, dev_in_tiles.buf});
 
     alloc_w = w; alloc_h = h; alloc_cap = new_cap; alloc_raw_stride = new_raw;
+    last_status = GpuEvalStatus::Ok;
+    last_error.clear();
     return true;
   }
 
@@ -343,8 +372,37 @@ void VulkanBandingPipeline::reset_temporal_state() noexcept {
   impl_->ref_temp.reset();
   for (auto& s : impl_->in_temp) s.reset();
 }
+GpuEvalStatus VulkanBandingPipeline::last_error_status() const noexcept {
+  return impl_ ? impl_->last_status : GpuEvalStatus::FatalError;
+}
+std::string VulkanBandingPipeline::last_error_message() const {
+  return (impl_ && !impl_->last_error.empty()) ? impl_->last_error
+                                               : "Vulkan banding pipeline error";
+}
+void VulkanBandingPipeline::set_vram_budget_override_for_test(uint64_t max_device_local_bytes) noexcept {
+  if (!impl_) return;
+  impl_->vram_budget_override = static_cast<VkDeviceSize>(max_device_local_bytes);
+  if (impl_->device) {
+    vkDeviceWaitIdle(impl_->device);
+    impl_->destroy_buffers();
+    impl_->alloc_w = impl_->alloc_h = impl_->alloc_cap = 0;
+    impl_->alloc_raw_stride = 0;
+  }
+}
+int VulkanBandingPipeline::reserve_for_stream(int width, int height, int desired_batch,
+                                              size_t max_raw_bytes) {
+  if (!is_available() || width <= 0 || height <= 0) return 0;
+  int cap = std::max(1, desired_batch);
+  while (cap >= 1) {
+    if (impl_->ensure_capacity(width, height, cap, static_cast<VkDeviceSize>(max_raw_bytes))) {
+      return cap;
+    }
+    cap = (cap > 1) ? (cap / 2) : 0;
+  }
+  return 0;
+}
 
-std::unique_ptr<VulkanBandingPipeline> VulkanBandingPipeline::try_create() {
+std::unique_ptr<VulkanBandingPipeline> VulkanBandingPipeline::try_create(bool allow_software) {
 #ifdef _WIN32
   static const bool kHasVulkanLoader = (LoadLibraryW(L"vulkan-1.dll") != nullptr);
   if (!kHasVulkanLoader) return nullptr;
@@ -370,17 +428,14 @@ std::unique_ptr<VulkanBandingPipeline> VulkanBandingPipeline::try_create() {
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, nullptr);
     std::vector<VkQueueFamilyProperties> qps(nq);
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qps.data());
-    const int dev_base = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 1000 : 100;
     for (uint32_t qi = 0; qi < nq; ++qi) {
-      if ((qps[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) && qps[qi].queueCount > 0) {
-        const bool dedicated_async = (qps[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0;
-        const int sc = dev_base + (dedicated_async ? 50 : 0);
-        if (sc > best_score) {
-          best_score = sc; im->phys = pd; im->q_family = qi;
-          im->async_compute_queue = dedicated_async;
-          im->dev_name = props.deviceName;
-          im->min_align = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 256);
-        }
+      const int sc = score_vulkan_queue(props, qps[qi], allow_software);
+      if (sc > best_score) {
+        best_score = sc; im->phys = pd; im->q_family = qi;
+        im->async_compute_queue = (qps[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0;
+        im->dev_name = props.deviceName;
+        im->min_align = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 256);
+        im->max_ssbo_range = props.limits.maxStorageBufferRange;
       }
     }
   }

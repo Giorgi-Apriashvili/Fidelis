@@ -25,7 +25,7 @@ struct GpuFrameMetrics {
 
 class VulkanComputeEngine {
  public:
-  static std::unique_ptr<VulkanComputeEngine> try_create();
+  static std::unique_ptr<VulkanComputeEngine> try_create(bool allow_software = false);
   ~VulkanComputeEngine();
 
   VulkanComputeEngine(const VulkanComputeEngine&) = delete;

@@ -8,11 +8,22 @@
 #include "fidelis/metrics/grain_texture.hpp"
 #include "fidelis/metrics/ssimulacra2.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fidelis::compute {
+
+enum class GpuEvalStatus : uint8_t {
+  Ok = 0,
+  OutOfVram = 1,
+  DeviceLost = 2,
+  FatalError = 3
+};
+
+[[nodiscard]] bool is_software_vulkan_adapter_name(std::string_view device_name) noexcept;
 
 struct FullGpuFrameResult {
   metrics::Ssimulacra2Result s2;
@@ -24,7 +35,7 @@ struct FullGpuFrameResult {
 
 class VulkanFullPipeline {
  public:
-  static std::unique_ptr<VulkanFullPipeline> try_create();
+  static std::unique_ptr<VulkanFullPipeline> try_create(bool allow_software = false);
   ~VulkanFullPipeline();
 
   VulkanFullPipeline(const VulkanFullPipeline&) = delete;
@@ -34,6 +45,12 @@ class VulkanFullPipeline {
   [[nodiscard]] std::string device_name() const;
   [[nodiscard]] bool uses_dedicated_async_queue() const noexcept;
   [[nodiscard]] int max_batch_frames(int width, int height) const noexcept;
+  [[nodiscard]] GpuEvalStatus last_error_status() const noexcept;
+  [[nodiscard]] std::string last_error_message() const;
+
+  void set_vram_budget_override_for_test(uint64_t max_device_local_bytes) noexcept;
+  [[nodiscard]] int reserve_for_stream(int width, int height, int desired_batch,
+                                       int num_encodes, size_t max_raw_bytes);
 
   void reset_temporal_state() noexcept;
 

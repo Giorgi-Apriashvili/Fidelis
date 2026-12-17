@@ -1,8 +1,26 @@
 #include "vulkan_full_internal.hpp"
 
+#include <cctype>
+#include <format>
+
 #if defined(__clang__)
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 #endif
+
+namespace fidelis::compute {
+
+bool is_software_vulkan_adapter_name(std::string_view device_name) noexcept {
+  std::string low;
+  low.reserve(device_name.size());
+  for (char c : device_name) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  return low.find("lavapipe") != std::string::npos ||
+         low.find("llvmpipe") != std::string::npos ||
+         low.find("swiftshader") != std::string::npos ||
+         low.find("microsoft basic render") != std::string::npos ||
+         low.find("warp") != std::string::npos;
+}
+
+}  // namespace fidelis::compute
 
 namespace fidelis::compute::vkfull {
 
@@ -42,16 +60,76 @@ void GpuBuffer::destroy(VkDevice dev) {
   size = 0;
 }
 
+bool is_software_vulkan_device(const VkPhysicalDeviceProperties& props) noexcept {
+  return props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
+         is_software_vulkan_adapter_name(props.deviceName);
+}
+
+bool supports_fidelis_vulkan_1_3(const VkPhysicalDeviceProperties& props) noexcept {
+  return props.apiVersion >= VK_API_VERSION_1_3 &&
+         props.limits.maxComputeSharedMemorySize >= 16384u &&
+         props.limits.maxComputeWorkGroupInvocations >= 256u &&
+         props.limits.maxStorageBufferRange >= (128u << 20);
+}
+
+int score_vulkan_queue(const VkPhysicalDeviceProperties& props,
+                       const VkQueueFamilyProperties& qf, bool allow_software) noexcept {
+  if (!supports_fidelis_vulkan_1_3(props)) return -1;
+  if ((qf.queueFlags & VK_QUEUE_COMPUTE_BIT) == 0 || qf.queueCount == 0) return -1;
+  const bool sw = is_software_vulkan_device(props);
+  if (sw && !allow_software) return -1;
+  int base = 100;
+  if (sw) base = 10;
+  else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) base = 1000;
+  else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) base = 250;
+  const bool dedicated_async = (qf.queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0;
+  return base + (dedicated_async ? 50 : 0);
+}
+
+std::string format_submit_wait_error(const std::string& dev_name, VkResult vr,
+                                     GpuEvalStatus& out_status) {
+  if (vr == VK_ERROR_DEVICE_LOST || vr == VK_TIMEOUT) {
+    out_status = GpuEvalStatus::DeviceLost;
+    return std::format(
+        "GPU device lost or driver timeout (TDR) on '{}' (VkResult={}); retry or use --backend cpu",
+        dev_name, static_cast<int>(vr));
+  }
+  if (vr == VK_ERROR_OUT_OF_DEVICE_MEMORY || vr == VK_ERROR_OUT_OF_HOST_MEMORY) {
+    out_status = GpuEvalStatus::OutOfVram;
+    return std::format("Out of GPU memory on '{}'; retry or use --backend cpu", dev_name);
+  }
+  out_status = GpuEvalStatus::FatalError;
+  return std::format("Vulkan compute execution failed on '{}' (VkResult={}); retry or use --backend cpu",
+                     dev_name, static_cast<int>(vr));
+}
+
 bool create_buffer(VkPhysicalDevice phys, VkDevice dev, VkDeviceSize bytes,
-                   VkBufferUsageFlags usage, bool device_local, GpuBuffer& out) {
+                   VkBufferUsageFlags usage, bool device_local, GpuBuffer& out,
+                   VramTracker* tracker) {
   out.destroy(dev);
+  const VkDeviceSize req_bytes = std::max<VkDeviceSize>(bytes, 256);
+  if (tracker) {
+    if ((usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) && tracker->max_ssbo_range > 0 &&
+        req_bytes > tracker->max_ssbo_range) {
+      return false;
+    }
+    if (device_local && tracker->budget_bytes > 0 &&
+        (tracker->used_dev_bytes + req_bytes) > tracker->budget_bytes) {
+      return false;
+    }
+  }
   VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-  bi.size = std::max<VkDeviceSize>(bytes, 256);
+  bi.size = req_bytes;
   bi.usage = usage;
   bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   if (vkCreateBuffer(dev, &bi, nullptr, &out.buf) != VK_SUCCESS) return false;
   VkMemoryRequirements mr{};
   vkGetBufferMemoryRequirements(dev, out.buf, &mr);
+  if (tracker && device_local && tracker->budget_bytes > 0 &&
+      (tracker->used_dev_bytes + mr.size) > tracker->budget_bytes) {
+    out.destroy(dev);
+    return false;
+  }
 
   uint32_t mt = UINT32_MAX;
   if (device_local) {
@@ -66,16 +144,17 @@ bool create_buffer(VkPhysicalDevice phys, VkDevice dev, VkDeviceSize bytes,
     mt = find_mem_type(phys, mr.memoryTypeBits,
                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   }
-  if (mt == UINT32_MAX) return false;
+  if (mt == UINT32_MAX) { out.destroy(dev); return false; }
 
   VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   ai.allocationSize = mr.size;
   ai.memoryTypeIndex = mt;
-  if (vkAllocateMemory(dev, &ai, nullptr, &out.mem) != VK_SUCCESS) return false;
-  if (vkBindBufferMemory(dev, out.buf, out.mem, 0) != VK_SUCCESS) return false;
+  if (vkAllocateMemory(dev, &ai, nullptr, &out.mem) != VK_SUCCESS) { out.destroy(dev); return false; }
+  if (vkBindBufferMemory(dev, out.buf, out.mem, 0) != VK_SUCCESS) { out.destroy(dev); return false; }
   if (!device_local) {
-    if (vkMapMemory(dev, out.mem, 0, bi.size, 0, &out.mapped) != VK_SUCCESS) return false;
+    if (vkMapMemory(dev, out.mem, 0, bi.size, 0, &out.mapped) != VK_SUCCESS) { out.destroy(dev); return false; }
   }
+  if (tracker && device_local) tracker->used_dev_bytes += mr.size;
   out.size = bi.size;
   return true;
 }

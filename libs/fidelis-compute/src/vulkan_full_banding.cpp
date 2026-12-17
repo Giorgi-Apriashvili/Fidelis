@@ -95,7 +95,7 @@ void VulkanFullPipeline::Impl::destroy_banding_resources() {
   if (dsl_buf7) { vkDestroyDescriptorSetLayout(device, dsl_buf7, nullptr); dsl_buf7 = VK_NULL_HANDLE; }
 }
 
-bool VulkanFullPipeline::Impl::ensure_banding_capacity(int w, int h, int new_cap) {
+bool VulkanFullPipeline::Impl::ensure_banding_capacity(int w, int h, int new_cap, VramTracker* tracker) {
   band_num_scales = 1;
   band_w[0] = w; band_h[0] = h;
   for (int s = 1; s < 4; ++s) {
@@ -115,13 +115,13 @@ bool VulkanFullPipeline::Impl::ensure_banding_capacity(int w, int h, int new_cap
   const VkBufferUsageFlags dev_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-  if (!create_buffer(phys, device, tot_btiles, stg_u, false, stg_band_src) ||
-      !create_buffer(phys, device, tot_btiles, stg_u, false, stg_band_enc) ||
-      !create_buffer(phys, device, plane_bytes * 3, dev_u, true, dev_band_jraw) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_band_nits) ||
-      !create_buffer(phys, device, ds_stride, dev_u, true, dev_band_ds) ||
-      !create_buffer(phys, device, tot_btiles, dev_u, true, dev_band_src_tiles) ||
-      !create_buffer(phys, device, tot_btiles, dev_u, true, dev_band_enc_tiles)) {
+  if (!create_buffer(phys, device, tot_btiles, stg_u, false, stg_band_src, tracker) ||
+      !create_buffer(phys, device, tot_btiles, stg_u, false, stg_band_enc, tracker) ||
+      !create_buffer(phys, device, plane_bytes * 3, dev_u, true, dev_band_jraw, tracker) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_band_nits, tracker) ||
+      !create_buffer(phys, device, ds_stride, dev_u, true, dev_band_ds, tracker) ||
+      !create_buffer(phys, device, tot_btiles, dev_u, true, dev_band_src_tiles, tracker) ||
+      !create_buffer(phys, device, tot_btiles, dev_u, true, dev_band_enc_tiles, tracker)) {
     return false;
   }
   for (int s = 0; s < 4; ++s) {
@@ -130,7 +130,7 @@ bool VulkanFullPipeline::Impl::ensure_banding_capacity(int w, int h, int new_cap
                                  : 0;
     VkDeviceSize floats = std::max(static_cast<VkDeviceSize>(band_w[s]) * band_h[s] * 3, min_cells);
     const VkDeviceSize sb = std::max<VkDeviceSize>(256, align_up(floats * sizeof(float), min_align));
-    if (!create_buffer(phys, device, sb, dev_u, true, dev_band_s[s])) return false;
+    if (!create_buffer(phys, device, sb, dev_u, true, dev_band_s[s], tracker)) return false;
   }
 
   auto bind_static = [&](VkDescriptorSet ds, std::initializer_list<VkBuffer> bufs) {

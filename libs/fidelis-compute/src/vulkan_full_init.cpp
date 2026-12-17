@@ -11,6 +11,7 @@
 #include <windows.h>
 #endif
 
+#include <format>
 #include <initializer_list>
 #include <utility>
 
@@ -120,8 +121,19 @@ bool VulkanFullPipeline::Impl::submit_and_wait() {
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.commandBufferCount = 1;
   si.pCommandBuffers = &cmd;
-  if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
-  return vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ULL) == VK_SUCCESS;
+  VkResult vr = vkQueueSubmit(queue, 1, &si, fence);
+  if (vr != VK_SUCCESS) {
+    last_error = format_submit_wait_error(dev_name, vr, last_status);
+    return false;
+  }
+  vr = vkWaitForFences(device, 1, &fence, VK_TRUE, 10'000'000'000ULL);
+  if (vr != VK_SUCCESS) {
+    last_error = format_submit_wait_error(dev_name, vr, last_status);
+    return false;
+  }
+  last_status = GpuEvalStatus::Ok;
+  last_error.clear();
+  return true;
 }
 
 bool VulkanFullPipeline::Impl::ensure_capacity(int w, int h, int cap, int n_enc, VkDeviceSize raw_stride) {
@@ -192,49 +204,60 @@ bool VulkanFullPipeline::Impl::ensure_capacity(int w, int h, int cap, int n_enc,
   const VkBufferUsageFlags stg_u = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
   const VkBufferUsageFlags dev_u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-
-  if (!create_buffer(phys, device, tot_raw, stg_u, false, stg_raw) ||
-      !create_buffer(phys, device, tot_bu, stg_u, false, stg_bu_tiles) ||
-      !create_buffer(phys, device, tot_s2, stg_u, false, stg_s2_tiles) ||
-      !create_buffer(phys, device, tot_gtiles, stg_u, false, stg_grain_src) ||
-      !create_buffer(phys, device, tot_gtiles, stg_u, false, stg_grain_enc) ||
-      !create_buffer(phys, device, tot_cv, stg_u, false, stg_cvvdp) ||
-      !create_buffer(phys, device, tot_raw, dev_u, true, dev_raw) ||
-      !create_buffer(phys, device, tot_img, dev_u, true, dev_src_rgb) ||
-      !create_buffer(phys, device, tot_img, dev_u, true, dev_enc_rgb) ||
-      !create_buffer(phys, device, tot_img, dev_u, true, dev_src_xyb) ||
-      !create_buffer(phys, device, tot_img, dev_u, true, dev_enc_xyb) ||
-      !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_src[0]) ||
-      !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_src[1]) ||
-      !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_enc[0]) ||
-      !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_enc[1]) ||
-      !create_buffer(phys, device, plane_bytes * 3, dev_u, true, dev_bu_slf) ||
-      !create_buffer(phys, device, plane_bytes * 3, dev_u, true, dev_bu_elf) ||
-      !create_buffer(phys, device, tot_bu, dev_u, true, dev_bu_tiles) ||
-      !create_buffer(phys, device, tot_s2, dev_u, true, dev_s2_tiles) ||
-      !create_buffer(phys, device, img_stride * (3 + new_cap), dev_u, true, dev_src_dkl) ||
-      !create_buffer(phys, device, img_stride * (3 + new_cap), dev_u, true, dev_enc_dkl) ||
-      !create_buffer(phys, device, img_stride * 3, dev_u, true, dev_dkl_rot_tmp) ||
-      !create_buffer(phys, device, img_stride * 3 * new_enc, dev_u, true, dev_enc_carry_dkl) ||
-      !create_buffer(phys, device, n * sizeof(uint32_t) * new_cap, dev_u, true, dev_src_mask) ||
-      !create_buffer(phys, device, plane_bytes * (1 + new_cap), dev_u, true, dev_src_hf) ||
-      !create_buffer(phys, device, plane_bytes * (1 + new_cap), dev_u, true, dev_enc_hf) ||
-      !create_buffer(phys, device, plane_bytes * new_enc, dev_u, true, dev_enc_carry_hf) ||
-      !create_buffer(phys, device, tot_gtiles, dev_u, true, dev_grain_src) ||
-      !create_buffer(phys, device, tot_gtiles, dev_u, true, dev_grain_enc) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_perc) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_lin) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_g1) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_g2) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_g4) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_blur_tmp) ||
-      !create_buffer(phys, device, img_stride, dev_u, true, dev_cv_pyr[0]) ||
-      !create_buffer(phys, device, img_stride, dev_u, true, dev_cv_pyr[1]) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_cv_bdiff) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_cv_mraw) ||
-      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_cv_mblur) ||
-      !create_buffer(phys, device, tot_cv, dev_u, true, dev_cvvdp)) {
+  VramTracker trk{max_ssbo_range, vram_budget_override, 0};
+  auto fail_oom = [&]() {
+    destroy_buffers();
+    alloc_w = alloc_h = alloc_cap = alloc_enc = 0;
+    alloc_raw_stride = 0;
+    last_status = GpuEvalStatus::OutOfVram;
+    last_error = std::format(
+        "Insufficient GPU VRAM on '{}' for {}x{} (batch={}); retry with --backend cpu",
+        dev_name, w, h, new_cap);
     return false;
+  };
+
+  if (!create_buffer(phys, device, tot_raw, stg_u, false, stg_raw, &trk) ||
+      !create_buffer(phys, device, tot_bu, stg_u, false, stg_bu_tiles, &trk) ||
+      !create_buffer(phys, device, tot_s2, stg_u, false, stg_s2_tiles, &trk) ||
+      !create_buffer(phys, device, tot_gtiles, stg_u, false, stg_grain_src, &trk) ||
+      !create_buffer(phys, device, tot_gtiles, stg_u, false, stg_grain_enc, &trk) ||
+      !create_buffer(phys, device, tot_cv, stg_u, false, stg_cvvdp, &trk) ||
+      !create_buffer(phys, device, tot_raw, dev_u, true, dev_raw, &trk) ||
+      !create_buffer(phys, device, tot_img, dev_u, true, dev_src_rgb, &trk) ||
+      !create_buffer(phys, device, tot_img, dev_u, true, dev_enc_rgb, &trk) ||
+      !create_buffer(phys, device, tot_img, dev_u, true, dev_src_xyb, &trk) ||
+      !create_buffer(phys, device, tot_img, dev_u, true, dev_enc_xyb, &trk) ||
+      !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_src[0], &trk) ||
+      !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_src[1], &trk) ||
+      !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_enc[0], &trk) ||
+      !create_buffer(phys, device, tot_ds, dev_u, true, dev_ds_enc[1], &trk) ||
+      !create_buffer(phys, device, plane_bytes * 3, dev_u, true, dev_bu_slf, &trk) ||
+      !create_buffer(phys, device, plane_bytes * 3, dev_u, true, dev_bu_elf, &trk) ||
+      !create_buffer(phys, device, tot_bu, dev_u, true, dev_bu_tiles, &trk) ||
+      !create_buffer(phys, device, tot_s2, dev_u, true, dev_s2_tiles, &trk) ||
+      !create_buffer(phys, device, img_stride * (3 + new_cap), dev_u, true, dev_src_dkl, &trk) ||
+      !create_buffer(phys, device, img_stride * (3 + new_cap), dev_u, true, dev_enc_dkl, &trk) ||
+      !create_buffer(phys, device, img_stride * 3, dev_u, true, dev_dkl_rot_tmp, &trk) ||
+      !create_buffer(phys, device, img_stride * 3 * new_enc, dev_u, true, dev_enc_carry_dkl, &trk) ||
+      !create_buffer(phys, device, n * sizeof(uint32_t) * new_cap, dev_u, true, dev_src_mask, &trk) ||
+      !create_buffer(phys, device, plane_bytes * (1 + new_cap), dev_u, true, dev_src_hf, &trk) ||
+      !create_buffer(phys, device, plane_bytes * (1 + new_cap), dev_u, true, dev_enc_hf, &trk) ||
+      !create_buffer(phys, device, plane_bytes * new_enc, dev_u, true, dev_enc_carry_hf, &trk) ||
+      !create_buffer(phys, device, tot_gtiles, dev_u, true, dev_grain_src, &trk) ||
+      !create_buffer(phys, device, tot_gtiles, dev_u, true, dev_grain_enc, &trk) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_perc, &trk) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_lin, &trk) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_g1, &trk) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_g2, &trk) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_g4, &trk) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_blur_tmp, &trk) ||
+      !create_buffer(phys, device, img_stride, dev_u, true, dev_cv_pyr[0], &trk) ||
+      !create_buffer(phys, device, img_stride, dev_u, true, dev_cv_pyr[1], &trk) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_cv_bdiff, &trk) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_cv_mraw, &trk) ||
+      !create_buffer(phys, device, plane_bytes, dev_u, true, dev_cv_mblur, &trk) ||
+      !create_buffer(phys, device, tot_cv, dev_u, true, dev_cvvdp, &trk)) {
+    return fail_oom();
   }
 
   auto bind_dyn = [&](VkDescriptorSet ds, std::initializer_list<std::pair<VkBuffer, VkDeviceSize>> list) {
@@ -304,9 +327,12 @@ bool VulkanFullPipeline::Impl::ensure_capacity(int w, int h, int cap, int n_enc,
   bind_static(ds_bu_mask, {dev_src_xyb.buf, dev_bu_slf.buf, dev_enc_xyb.buf, dev_bu_elf.buf, dev_cv_mraw.buf});
   bind_static(ds_bu_eval, {dev_src_xyb.buf, dev_bu_slf.buf, dev_enc_xyb.buf, dev_bu_elf.buf, dev_cv_mblur.buf, dev_bu_tiles.buf});
 
+  if (!ensure_banding_capacity(w, h, new_cap, &trk)) return fail_oom();
   alloc_w = w; alloc_h = h; alloc_cap = new_cap; alloc_enc = new_enc;
   alloc_raw_stride = new_raw_stride;
-  return ensure_banding_capacity(w, h, new_cap);
+  last_status = GpuEvalStatus::Ok;
+  last_error.clear();
+  return true;
 }
 
 void VulkanFullPipeline::Impl::record_blur(VkDescriptorSet ds_h, VkDescriptorSet ds_v, uint32_t w, uint32_t h,
@@ -343,13 +369,42 @@ int VulkanFullPipeline::max_batch_frames(int width, int height) const noexcept {
   const int64_t px = static_cast<int64_t>(width) * height;
   return (px > 2'200'000) ? 4 : 8;
 }
+GpuEvalStatus VulkanFullPipeline::last_error_status() const noexcept {
+  return impl_ ? impl_->last_status : GpuEvalStatus::FatalError;
+}
+std::string VulkanFullPipeline::last_error_message() const {
+  return (impl_ && !impl_->last_error.empty()) ? impl_->last_error
+                                               : "Vulkan full GPU pipeline error";
+}
+void VulkanFullPipeline::set_vram_budget_override_for_test(uint64_t max_device_local_bytes) noexcept {
+  if (!impl_) return;
+  impl_->vram_budget_override = static_cast<VkDeviceSize>(max_device_local_bytes);
+  if (impl_->device) {
+    vkDeviceWaitIdle(impl_->device);
+    impl_->destroy_buffers();
+    impl_->alloc_w = impl_->alloc_h = impl_->alloc_cap = impl_->alloc_enc = 0;
+    impl_->alloc_raw_stride = 0;
+  }
+}
+int VulkanFullPipeline::reserve_for_stream(int width, int height, int desired_batch,
+                                           int num_encodes, size_t max_raw_bytes) {
+  if (!is_available() || width <= 0 || height <= 0 || num_encodes <= 0) return 0;
+  int cap = std::max(1, desired_batch);
+  while (cap >= 1) {
+    if (impl_->ensure_capacity(width, height, cap, num_encodes, static_cast<VkDeviceSize>(max_raw_bytes))) {
+      return cap;
+    }
+    cap = (cap > 1) ? (cap / 2) : 0;
+  }
+  return 0;
+}
 void VulkanFullPipeline::reset_temporal_state() noexcept {
   if (!impl_) return;
   impl_->band_src_temp.reset();
   for (auto& s : impl_->band_enc_temp) s.reset();
 }
 
-std::unique_ptr<VulkanFullPipeline> VulkanFullPipeline::try_create() {
+std::unique_ptr<VulkanFullPipeline> VulkanFullPipeline::try_create(bool allow_software) {
 #ifdef _WIN32
   static const bool kHasVulkanLoader = (LoadLibraryW(L"vulkan-1.dll") != nullptr);
   if (!kHasVulkanLoader) return nullptr;
@@ -375,17 +430,14 @@ std::unique_ptr<VulkanFullPipeline> VulkanFullPipeline::try_create() {
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, nullptr);
     std::vector<VkQueueFamilyProperties> qps(nq);
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qps.data());
-    const int dev_base = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 1000 : 100;
     for (uint32_t qi = 0; qi < nq; ++qi) {
-      if ((qps[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) && qps[qi].queueCount > 0) {
-        const bool dedicated_async = (qps[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0;
-        const int sc = dev_base + (dedicated_async ? 50 : 0);
-        if (sc > best_score) {
-          best_score = sc; im->phys = pd; im->q_family = qi;
-          im->async_compute_queue = dedicated_async;
-          im->dev_name = props.deviceName;
-          im->min_align = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 256);
-        }
+      const int sc = score_vulkan_queue(props, qps[qi], allow_software);
+      if (sc > best_score) {
+        best_score = sc; im->phys = pd; im->q_family = qi;
+        im->async_compute_queue = (qps[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0;
+        im->dev_name = props.deviceName;
+        im->min_align = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 256);
+        im->max_ssbo_range = props.limits.maxStorageBufferRange;
       }
     }
   }

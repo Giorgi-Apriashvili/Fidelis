@@ -1,4 +1,5 @@
 #include "fidelis/compute/vulkan_engine.hpp"
+#include "vulkan_full_internal.hpp"
 
 #if defined(__clang__)
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
@@ -364,7 +365,7 @@ bool VulkanComputeEngine::uses_dedicated_async_queue() const noexcept {
   return impl_ && impl_->async_compute_queue;
 }
 
-std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
+std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create(bool allow_software) {
 #ifdef _WIN32
   static const bool kHasVulkanLoader = (LoadLibraryW(L"vulkan-1.dll") != nullptr);
   if (!kHasVulkanLoader) return nullptr;
@@ -390,17 +391,13 @@ std::unique_ptr<VulkanComputeEngine> VulkanComputeEngine::try_create() {
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, nullptr);
     std::vector<VkQueueFamilyProperties> qps(nq);
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qps.data());
-    const int dev_base = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 1000 : 100;
     for (uint32_t qi = 0; qi < nq; ++qi) {
-      if ((qps[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) && qps[qi].queueCount > 0) {
-        const bool dedicated_async = (qps[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0;
-        const int sc = dev_base + (dedicated_async ? 50 : 0);
-        if (sc > best_score) {
-          best_score = sc; im->phys = pd; im->q_family = qi;
-          im->async_compute_queue = dedicated_async;
-          im->dev_name = props.deviceName;
-          im->min_align = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 256);
-        }
+      const int sc = vkfull::score_vulkan_queue(props, qps[qi], allow_software);
+      if (sc > best_score) {
+        best_score = sc; im->phys = pd; im->q_family = qi;
+        im->async_compute_queue = (qps[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0;
+        im->dev_name = props.deviceName;
+        im->min_align = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 256);
       }
     }
   }
