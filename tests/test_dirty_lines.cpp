@@ -200,3 +200,66 @@ FIDELIS_TEST(dirty_lines_autocrop_letterbox_and_imax_switch) {
   REQUIRE(res.frames[6].active_crop.height == 180);
   REQUIRE(res.frames[6].edge_depth_px[1] == 0);
 }
+
+FIDELIS_TEST(dirty_lines_steep_curved_bokeh_and_dark_vignette_zero_fp) {
+  metrics::DirtyLinesConfig cfg;
+  cfg.auto_crop = true;
+
+  // 1) Steep curved out-of-focus bokeh (~6-9 raw JND/px) along top edge + subtle 1.5% d=0 shading
+  std::vector<color::Image3F> bokeh;
+  for (int i = 0; i < 6; ++i) {
+    color::Image3F img;
+    img.allocate(640, 240);
+    uint32_t st = 900u + static_cast<uint32_t>(i);
+    for (int y = 0; y < 240; ++y) {
+      const float yf = static_cast<float>(std::min(y, 24));
+      const float v_bokeh = std::clamp(0.08f + 0.022f * yf - 0.00025f * yf * yf, 0.05f, 0.90f);
+      const float lin_bokeh = std::pow(v_bokeh, 2.4f);
+      for (int x = 0; x < 640; ++x) {
+        st = st * 1664525u + 1013904223u;
+        const float n = (static_cast<float>(st >> 8) / static_cast<float>(1u << 24)) * 2.0f - 1.0f;
+        float val = (x < 384) ? lin_bokeh : 0.085f;  // steep bokeh on left/center, subtle flat grain on right
+        if (y == 0 && x >= 384) val *= 0.985f;       // imperceptible ~1.5% edge roll-off
+        val = std::clamp(val + n * 0.003f, 0.001f, 0.95f);
+        img.row(0, y)[x] = img.row(1, y)[x] = img.row(2, y)[x] = val;
+      }
+    }
+    bokeh.push_back(std::move(img));
+  }
+  auto r_bokeh = run_seq(bokeh, cfg);
+  REQUIRE(r_bokeh.ranges.empty());
+  REQUIRE(r_bokeh.edges[1].dominant_depth_px == 0);
+  REQUIRE(r_bokeh.frames[0].edge_depth_px[1] == 0);
+
+  // 2) Dark room with studio-black outer 180-column vignette into a dim center lantern (auto_crop = true)
+  std::vector<color::Image3F> vignette;
+  for (int i = 0; i < 6; ++i) {
+    color::Image3F img;
+    img.allocate(640, 240);
+    for (int y = 0; y < 240; ++y) {
+      const float dy = (static_cast<float>(y) - 120.0f) / 100.0f;
+      for (int x = 0; x < 640; ++x) {
+        float val = 0.0f;
+        if (x >= 180 && x < 460) {
+          const float dx = (static_cast<float>(x) - 320.0f) / 140.0f;
+          const float r = std::hypot(dx, dy);
+          if (r < 1.0f) {
+            const float t = 1.0f - r;
+            val = 0.16f * t * t * t;
+          }
+        }
+        img.row(0, y)[x] = img.row(1, y)[x] = img.row(2, y)[x] = val;
+      }
+    }
+    vignette.push_back(std::move(img));
+  }
+  auto r_vig = run_seq(vignette, cfg);
+  REQUIRE(r_vig.recommended_crop.x == 0);
+  REQUIRE(r_vig.recommended_crop.y == 0);
+  REQUIRE(r_vig.recommended_crop.width == 640);
+  REQUIRE(r_vig.recommended_crop.height == 240);
+  REQUIRE(r_vig.frames[0].active_crop.x == 0);
+  REQUIRE(r_vig.frames[0].active_crop.width == 640);
+  REQUIRE(!r_vig.has_matte_bars);
+  REQUIRE(r_vig.ranges.empty());
+}

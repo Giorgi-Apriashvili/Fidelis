@@ -233,37 +233,164 @@ DirtyLinesSequenceSummary finalize_dirty_lines_sequence(const std::vector<int>& 
   }
   cuts.push_back(n);
 
-  std::vector<core::CropRect> shot_crops;
-  for (size_t c = 0; c + 1 < cuts.size(); ++c) {
+  struct ShotCropCand {
+    int p10_l = 0, p10_t = 0, p10_r = 0, p10_b = 0;
+    bool has_samples = false;
+    bool manual = false;
+    bool h_valid = false, v_valid = false;
+    bool h_lit = false, v_lit = false;
+    core::CropRect manual_rect{0, 0, 0, 0};
+    size_t weight = 0;
+  };
+  const size_t num_shots = cuts.size() - 1;
+  std::vector<ShotCropCand> cands(num_shots);
+  auto pct_mod2 = [](const std::vector<int>& v, size_t num, size_t den) noexcept {
+    const size_t idx = std::min(v.size() - 1, (v.size() * num) / den);
+    return snap_mod2_floor(v[idx]);
+  };
+
+  for (size_t c = 0; c < num_shots; ++c) {
     const size_t s0 = cuts[c], s1 = cuts[c + 1];
+    auto& cd = cands[c];
+    cd.weight = s1 - s0;
+    if (raw[s0].bounds.pad0 != 0u) {
+      cd.manual = true;
+      cd.has_samples = true;
+      cd.manual_rect = {raw[s0].bounds.crop_x, raw[s0].bounds.crop_y,
+                        raw[s0].bounds.crop_w, raw[s0].bounds.crop_h};
+      continue;
+    }
     std::vector<int> ml, mt, mr, mb;
+    double act_sum[4]{}, ref_sum[4]{};
+    int ref_cnt[4]{};
+    for (size_t i = s0; i < s1; ++i) {
+      if (raw[i].bounds.is_dark_fade != 0u) continue;
+      ml.push_back(raw[i].bounds.crop_x);
+      mt.push_back(raw[i].bounds.crop_y);
+      mr.push_back(full_w - (raw[i].bounds.crop_x + raw[i].bounds.crop_w));
+      mb.push_back(full_h - (raw[i].bounds.crop_y + raw[i].bounds.crop_h));
+      for (int e = 0; e < 4; ++e) {
+        act_sum[e] += raw[i].edge_active_frac[e];
+        if (raw[i].edge_active_frac[e] > 0.0f) {
+          ref_sum[e] += raw[i].edge_mean_ref_jnd[e];
+          ++ref_cnt[e];
+        }
+      }
+    }
+    if (ml.empty()) continue;
+    cd.has_samples = true;
+    std::sort(ml.begin(), ml.end());
+    std::sort(mt.begin(), mt.end());
+    std::sort(mr.begin(), mr.end());
+    std::sort(mb.begin(), mb.end());
+    cd.p10_l = pct_mod2(ml, 1, 10);
+    cd.p10_t = pct_mod2(mt, 1, 10);
+    cd.p10_r = pct_mod2(mr, 1, 10);
+    cd.p10_b = pct_mod2(mb, 1, 10);
+    const int p90_l = pct_mod2(ml, 9, 10), p90_t = pct_mod2(mt, 9, 10);
+    const int p90_r = pct_mod2(mr, 9, 10), p90_b = pct_mod2(mb, 9, 10);
+
+    double avg_act[4]{}, avg_ref[4]{};
+    const double inv_s = 1.0 / static_cast<double>(ml.size());
+    for (int e = 0; e < 4; ++e) {
+      avg_act[e] = act_sum[e] * inv_s;
+      avg_ref[e] = (ref_cnt[e] > 0) ? (ref_sum[e] / static_cast<double>(ref_cnt[e])) : 0.0;
+    }
+
+    const double h_act = 0.5 * (avg_act[0] + avg_act[2]);
+    const double h_ref = 0.5 * (avg_ref[0] + avg_ref[2]);
+    if (cd.p10_l == 0 && cd.p10_r == 0) {
+      cd.h_valid = true;
+      cd.h_lit = (h_act >= 0.35 && h_ref >= 24.0);
+    } else {
+      const bool h_stable = (p90_l - cd.p10_l <= 2) && (p90_r - cd.p10_r <= 2);
+      const bool h_sym = std::abs(cd.p10_l - cd.p10_r) <= 8;
+      const bool h_sharp = (h_act >= 0.40 && h_ref >= 28.0 &&
+                            std::min(avg_act[0], avg_act[2]) >= 0.30 &&
+                            std::min(avg_ref[0], avg_ref[2]) >= 22.0);
+      cd.h_valid = h_stable && h_sym && h_sharp;
+      cd.h_lit = cd.h_valid;
+    }
+
+    const double v_act = 0.5 * (avg_act[1] + avg_act[3]);
+    const double v_ref = 0.5 * (avg_ref[1] + avg_ref[3]);
+    if (cd.p10_t == 0 && cd.p10_b == 0) {
+      cd.v_valid = true;
+      cd.v_lit = (v_act >= 0.35 && v_ref >= 24.0);
+    } else {
+      const bool v_stable = (p90_t - cd.p10_t <= 2) && (p90_b - cd.p10_b <= 2);
+      const bool v_sym = std::abs(cd.p10_t - cd.p10_b) <= 8;
+      const bool v_sharp = (v_act >= 0.40 && v_ref >= 28.0 &&
+                            std::min(avg_act[1], avg_act[3]) >= 0.30 &&
+                            std::min(avg_ref[1], avg_ref[3]) >= 22.0);
+      cd.v_valid = v_stable && v_sym && v_sharp;
+      cd.v_lit = cd.v_valid;
+    }
+  }
+
+  // Clip-wide bright-shot consensus margins per axis (fallback for dark/vignetted shots).
+  int cons_l = 0, cons_r = 0, cons_t = 0, cons_b = 0;
+  size_t best_hw = 0, best_vw = 0;
+  for (size_t c = 0; c < num_shots; ++c) {
+    if (cands[c].h_valid && cands[c].h_lit) {
+      size_t w = 0;
+      for (size_t o = 0; o < num_shots; ++o) {
+        if (cands[o].h_valid && cands[o].h_lit &&
+            cands[o].p10_l == cands[c].p10_l && cands[o].p10_r == cands[c].p10_r) {
+          w += cands[o].weight;
+        }
+      }
+      if (w > best_hw) { best_hw = w; cons_l = cands[c].p10_l; cons_r = cands[c].p10_r; }
+    }
+    if (cands[c].v_valid && cands[c].v_lit) {
+      size_t w = 0;
+      for (size_t o = 0; o < num_shots; ++o) {
+        if (cands[o].v_valid && cands[o].v_lit &&
+            cands[o].p10_t == cands[c].p10_t && cands[o].p10_b == cands[c].p10_b) {
+          w += cands[o].weight;
+        }
+      }
+      if (w > best_vw) { best_vw = w; cons_t = cands[c].p10_t; cons_b = cands[c].p10_b; }
+    }
+  }
+
+  std::vector<std::pair<core::CropRect, size_t>> shot_crops;
+  for (size_t c = 0; c < num_shots; ++c) {
+    const size_t s0 = cuts[c], s1 = cuts[c + 1];
+    const auto& cd = cands[c];
     double motion_sum = 0.0;
     int motion_n = 0;
-    for (size_t i = s0; i < s1; ++i) {
-      if (raw[i].bounds.is_dark_fade == 0u) {
-        ml.push_back(raw[i].bounds.crop_x);
-        mt.push_back(raw[i].bounds.crop_y);
-        mr.push_back(full_w - (raw[i].bounds.crop_x + raw[i].bounds.crop_w));
-        mb.push_back(full_h - (raw[i].bounds.crop_y + raw[i].bounds.crop_h));
-      }
-      if (i > s0) {
-        double dj = 0.0;
-        for (int k = 0; k < 16; ++k) dj += std::fabs(raw[i].shot_grid[k] - raw[i - 1].shot_grid[k]);
-        motion_sum += dj / 16.0; ++motion_n;
-      }
+    for (size_t i = s0 + 1; i < s1; ++i) {
+      double dj = 0.0;
+      for (int k = 0; k < 16; ++k) dj += std::fabs(raw[i].shot_grid[k] - raw[i - 1].shot_grid[k]);
+      motion_sum += dj / 16.0; ++motion_n;
     }
     core::CropRect scrop{0, 0, full_w, full_h};
-    if (!ml.empty()) {
-      auto p10 = [](std::vector<int>& v) {
-        std::sort(v.begin(), v.end());
-        return snap_mod2_floor(v[v.size() / 10]);
-      };
-      const int cl = p10(ml), ct = p10(mt), cr = p10(mr), cb = p10(mb);
+    if (cd.manual) {
+      scrop = cd.manual_rect;
+    } else {
+      const int cl = cd.h_valid ? cd.p10_l : cons_l;
+      const int cr = cd.h_valid ? cd.p10_r : cons_r;
+      const int ct = cd.v_valid ? cd.p10_t : cons_t;
+      const int cb = cd.v_valid ? cd.p10_b : cons_b;
       scrop = {cl, ct, std::max(16, full_w - cl - cr), std::max(16, full_h - ct - cb)};
-      shot_crops.push_back(scrop);
     }
+    if (cd.has_samples) shot_crops.push_back({scrop, s1 - s0});
+
     const bool has_motion = (motion_n >= 3) && (motion_sum / static_cast<double>(motion_n) > 1.2);
     const size_t shot_len = s1 - s0;
+
+    auto edge_matches = [&](size_t idx, int e) noexcept -> bool {
+      const int rm = (e == 0) ? raw[idx].bounds.crop_x
+                   : (e == 1) ? raw[idx].bounds.crop_y
+                   : (e == 2) ? (full_w - (raw[idx].bounds.crop_x + raw[idx].bounds.crop_w))
+                              : (full_h - (raw[idx].bounds.crop_y + raw[idx].bounds.crop_h));
+      const int vm = (e == 0) ? scrop.x
+                   : (e == 1) ? scrop.y
+                   : (e == 2) ? (full_w - (scrop.x + scrop.width))
+                              : (full_h - (scrop.y + scrop.height));
+      return std::abs(rm - vm) <= 2;
+    };
 
     // Bidirectional within-shot temporal pinning per edge & depth.
     std::array<std::array<float, 4>, 4> pin_scale{};
@@ -271,7 +398,7 @@ DirtyLinesSequenceSummary finalize_dirty_lines_sequence(const std::vector<int>& 
       for (int d = 0; d < 4; ++d) {
         int act_f = 0, pos_f = 0, neg_f = 0, ch_f = 0, dead_f = 0;
         for (size_t i = s0; i < s1; ++i) {
-          if (raw[i].bounds.is_dark_fade || raw[i].edge_active_frac[e] < 0.25f) continue;
+          if (raw[i].bounds.is_dark_fade || !edge_matches(i, e) || raw[i].edge_active_frac[e] < 0.25f) continue;
           ++act_f;
           if (raw[i].depth_luma[e][d] >= threshold_jnd * 0.7) ++pos_f;
           else if (raw[i].depth_luma[e][d] <= -threshold_jnd * 0.7) ++neg_f;
@@ -297,10 +424,12 @@ DirtyLinesSequenceSummary finalize_dirty_lines_sequence(const std::vector<int>& 
       double max_e = 0.0, sum_e = 0.0;
       for (int e = 0; e < 4; ++e) {
         std::array<float, 4> dl{}, dc{}, dd{};
-        for (int d = 0; d < 4; ++d) {
-          dl[d] = raw[i].depth_luma[e][d] * pin_scale[e][d];
-          dc[d] = raw[i].depth_chroma[e][d] * pin_scale[e][d];
-          dd[d] = raw[i].depth_dead[e][d] * pin_scale[e][d];
+        if (edge_matches(i, e)) {
+          for (int d = 0; d < 4; ++d) {
+            dl[d] = raw[i].depth_luma[e][d] * pin_scale[e][d];
+            dc[d] = raw[i].depth_chroma[e][d] * pin_scale[e][d];
+            dd[d] = raw[i].depth_dead[e][d] * pin_scale[e][d];
+          }
         }
         const double sev = edge_severity_from_depths(
             dl, dc, dd, threshold_jnd, fr.edge_depth_px[e], fr.edge_category[e],
@@ -315,16 +444,16 @@ DirtyLinesSequenceSummary finalize_dirty_lines_sequence(const std::vector<int>& 
   }
 
   if (!shot_crops.empty()) {
-    seq.recommended_crop = shot_crops[0];
-    int best_votes = 0;
-    for (const auto& cr : shot_crops) {
-      int v = 0;
-      for (const auto& o : shot_crops) {
-        if (o.x == cr.x && o.y == cr.y && o.width == cr.width && o.height == cr.height) ++v;
+    seq.recommended_crop = shot_crops[0].first;
+    size_t best_votes = 0;
+    for (const auto& [cr, _w] : shot_crops) {
+      size_t v = 0;
+      for (const auto& [o, ow] : shot_crops) {
+        if (o.x == cr.x && o.y == cr.y && o.width == cr.width && o.height == cr.height) v += ow;
       }
       if (v > best_votes) { best_votes = v; seq.recommended_crop = cr; }
     }
-    for (const auto& cr : shot_crops) {
+    for (const auto& [cr, _w] : shot_crops) {
       if (std::abs(cr.x - seq.recommended_crop.x) >= 4 || std::abs(cr.y - seq.recommended_crop.y) >= 4 ||
           std::abs(cr.width - seq.recommended_crop.width) >= 4 || std::abs(cr.height - seq.recommended_crop.height) >= 4) {
         seq.has_variable_aspect = true;
@@ -367,11 +496,14 @@ DirtyLinesSequenceSummary finalize_dirty_lines_sequence(const std::vector<int>& 
   }
 
   // Contiguous hysteresis range segmentation (splits on shot cuts and distinct edge signatures).
+  auto has_dirty_edge = [](const DirtyLinesFrameResult& fr) noexcept {
+    return (fr.edge_depth_px[0] | fr.edge_depth_px[1] | fr.edge_depth_px[2] | fr.edge_depth_px[3]) > 0;
+  };
   const double sustain = threshold_jnd * 0.72;
   const double safe_fps = (fps > 1e-3) ? fps : 24.0;
   size_t i = 0;
   while (i < n) {
-    if (seq.frames[i].frame_severity_jnd < threshold_jnd) { ++i; continue; }
+    if (seq.frames[i].frame_severity_jnd < threshold_jnd || !has_dirty_edge(seq.frames[i])) { ++i; continue; }
     const size_t lo = i;
     size_t hi = i;
     int gap = 0;
@@ -379,7 +511,7 @@ DirtyLinesSequenceSummary finalize_dirty_lines_sequence(const std::vector<int>& 
     while (i + 1 < n) {
       ++i;
       if (seq.frames[i].is_scene_cut) { --i; break; }
-      const bool active = seq.frames[i].frame_severity_jnd >= sustain;
+      const bool active = (seq.frames[i].frame_severity_jnd >= sustain) && has_dirty_edge(seq.frames[i]);
       if (active) {
         if (seq.frames[i].edge_depth_px != base_depths && (i - lo) >= 4) { --i; break; }
         hi = i; gap = 0;
@@ -412,6 +544,7 @@ DirtyLinesSequenceSummary finalize_dirty_lines_sequence(const std::vector<int>& 
         if (rg.edge_category[e] == DirtyLineCategory::DeadBlanked) rg.has_dead_edge = true;
       }
     }
+    if ((rg.edge_depth[0] | rg.edge_depth[1] | rg.edge_depth[2] | rg.edge_depth[3]) == 0) continue;
     for (size_t j = lo; j <= hi; ++j) {
       sev_sum += seq.frames[j].frame_severity_jnd;
       rg.peak_severity_jnd = std::max(rg.peak_severity_jnd, seq.frames[j].frame_severity_jnd);

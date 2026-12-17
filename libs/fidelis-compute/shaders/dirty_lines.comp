@@ -51,15 +51,40 @@ bool is_flat_matte(bool horiz, int line_idx) {
     int px = horiz ? u : line_idx;
     int py = horiz ? line_idx : u;
     float ja = max(0.0, jnd[uint(py) * pc.width + uint(px)] - pc.j_black);
-    if (ja > 4.5) ++cnt;
-    float jc = min(ja, 12.0);
+    if (ja > 2.4) ++cnt;
+    float jc = min(ja, 8.0);
     sum += jc;
     sum2 += jc * jc;
   }
-  if (cnt > 6) return false;
+  if (cnt > 4) return false;
   float mean = sum / 64.0;
   float var = max(0.0, sum2 / 64.0 - mean * mean);
-  return sqrt(var) <= 1.6;
+  return sqrt(var) <= 0.75;
+}
+
+float pred_parabolic(float v0, float v1, float v2, float v3, int dist) {
+  float s1 = v0 - v1;
+  float s2 = v1 - v2;
+  float s3 = v2 - v3;
+  float curv = s1 - s2;
+  float curv2 = s2 - s3;
+  float tol = 2.0 + 0.35 * abs(s1);
+  float w_col = clamp(1.0 - max(abs(curv), abs(curv2)) / tol, 0.0, 1.0);
+  float step_f = float(dist);
+  float acc = clamp(0.5 * (curv + curv2), -2.5, 2.5) * w_col;
+  float quad = (dist == 1) ? (0.5 * clamp(curv, -2.5, 2.5) * w_col)
+                           : (0.5 * step_f * (step_f - 1.0) * acc);
+  return v0 + step_f * clamp(s1, -24.0, 24.0) * w_col + quad;
+}
+
+float step_kink(float vd, float vd1, float vd2, float res) {
+  float step0 = vd - vd1;
+  float step1 = vd1 - vd2;
+  if (step0 * step1 > 0.0 && abs(step0) <= 1.35 * abs(step1) + 0.8) {
+    float cap = max(0.0, abs(step0) - abs(step1));
+    if (abs(res) > cap) return (res >= 0.0) ? cap : -cap;
+  }
+  return res;
 }
 
 ivec2 edge_coord(uint e, BoundsData b, int u, int v) {
@@ -99,6 +124,7 @@ void run_bounds_and_grid() {
     b.raw_left = cx; b.raw_top = cy; b.raw_right = cx + cw - 1; b.raw_bottom = cy + ch - 1;
     b.crop_x = cx; b.crop_y = cy; b.crop_w = cw; b.crop_h = ch;
     b.has_matte_bars = (cx > 0 || cy > 0 || cw < w || ch < h) ? 1u : 0u;
+    b.pad0 = 1u;
   } else if (pc.auto_crop != 0u && w >= 24 && h >= 24) {
     int top = 0, bot = h - 1, lft = 0, rgt = w - 1;
     while (top < h / 2 && is_flat_matte(true, top)) ++top;
@@ -169,17 +195,20 @@ void main() {
     cC[k] = length(vec2(mRG[v] - 0.5 * (mRG[v - 1] + mRG[v + 1]),
                         mBY[v] - 0.5 * (mBY[v - 1] + mBY[v + 1])));
   }
-  st.ctrl_luma = med4(cL[0], cL[1], cL[2], cL[3]) * 1.35;
-  st.ctrl_chroma = med4(cC[0], cC[1], cC[2], cC[3]) * 1.35;
+  const float kEdgeCsfL[4] = float[4](0.36, 0.42, 0.48, 0.52);
+  const float kEdgeCsfC[4] = float[4](0.45, 0.50, 0.55, 0.58);
+
+  st.ctrl_luma = med4(cL[0], cL[1], cL[2], cL[3]) * 0.42 * 1.35;
+  st.ctrl_chroma = med4(cC[0], cC[1], cC[2], cC[3]) * 0.50 * 1.35;
   st.ref_jnd_l = mL[4] - pc.j_black;
   st.ref_nits = ref_nits_sum * inv_cnt;
 
   float mL_i = (mL[4]+mL[5]+mL[6]+mL[7]+mL[8]+mL[9]+mL[10]+mL[11]+mL[12]) / 9.0;
-  float sL_i = clamp((4.0*(mL[4]-mL[12]) + 3.0*(mL[5]-mL[11]) + 2.0*(mL[6]-mL[10]) + (mL[7]-mL[9])) / 60.0, -3.0, 3.0);
+  float sL_i = clamp((4.0*(mL[4]-mL[12]) + 3.0*(mL[5]-mL[11]) + 2.0*(mL[6]-mL[10]) + (mL[7]-mL[9])) / 60.0, -24.0, 24.0);
   float mR_i = (mRG[4]+mRG[5]+mRG[6]+mRG[7]+mRG[8]+mRG[9]+mRG[10]+mRG[11]+mRG[12]) / 9.0;
-  float sR_i = clamp((4.0*(mRG[4]-mRG[12]) + 3.0*(mRG[5]-mRG[11]) + 2.0*(mRG[6]-mRG[10]) + (mRG[7]-mRG[9])) / 60.0, -3.0, 3.0);
+  float sR_i = clamp((4.0*(mRG[4]-mRG[12]) + 3.0*(mRG[5]-mRG[11]) + 2.0*(mRG[6]-mRG[10]) + (mRG[7]-mRG[9])) / 60.0, -24.0, 24.0);
   float mB_i = (mBY[4]+mBY[5]+mBY[6]+mBY[7]+mBY[8]+mBY[9]+mBY[10]+mBY[11]+mBY[12]) / 9.0;
-  float sB_i = clamp((4.0*(mBY[4]-mBY[12]) + 3.0*(mBY[5]-mBY[11]) + 2.0*(mBY[6]-mBY[10]) + (mBY[7]-mBY[9])) / 60.0, -3.0, 3.0);
+  float sB_i = clamp((4.0*(mBY[4]-mBY[12]) + 3.0*(mBY[5]-mBY[11]) + 2.0*(mBY[6]-mBY[10]) + (mBY[7]-mBY[9])) / 60.0, -24.0, 24.0);
   float sqL = 0.0, sqR = 0.0, sqB = 0.0;
   for (int v = 4; v <= 12; ++v) {
     float eL = mL[v] - (mL_i + float(8 - v) * sL_i); sqL += eL * eL;
@@ -190,34 +219,29 @@ void main() {
 
   int a = 4;
   for (int d = 3; d >= 0; --d) {
-    float s1L = mL[a] - mL[a + 1], s2L = mL[a + 1] - mL[a + 2], s3L = mL[a + 2] - mL[a + 3];
-    float wL = clamp(1.0 - max(abs(s1L - s2L), abs(s2L - s3L)) / 2.0, 0.0, 1.0);
-    float slL = clamp(0.25 * (mL[a] + mL[a + 1] - mL[a + 2] - mL[a + 3]), -3.0, 3.0) * wL;
-    float pL = 0.5 * (mL[a] + mL[a + 1]) + (0.5 + float(a - d)) * slL;
-
-    float s1R = mRG[a] - mRG[a + 1], s2R = mRG[a + 1] - mRG[a + 2], s3R = mRG[a + 2] - mRG[a + 3];
-    float wR = clamp(1.0 - max(abs(s1R - s2R), abs(s2R - s3R)) / 2.0, 0.0, 1.0);
-    float slR = clamp(0.25 * (mRG[a] + mRG[a + 1] - mRG[a + 2] - mRG[a + 3]), -3.0, 3.0) * wR;
-    float pR = 0.5 * (mRG[a] + mRG[a + 1]) + (0.5 + float(a - d)) * slR;
-
-    float s1B = mBY[a] - mBY[a + 1], s2B = mBY[a + 1] - mBY[a + 2], s3B = mBY[a + 2] - mBY[a + 3];
-    float wB = clamp(1.0 - max(abs(s1B - s2B), abs(s2B - s3B)) / 2.0, 0.0, 1.0);
-    float slB = clamp(0.25 * (mBY[a] + mBY[a + 1] - mBY[a + 2] - mBY[a + 3]), -3.0, 3.0) * wB;
-    float pB = 0.5 * (mBY[a] + mBY[a + 1]) + (0.5 + float(a - d)) * slB;
+    float pL = pred_parabolic(mL[a], mL[a + 1], mL[a + 2], mL[a + 3], a - d);
+    float pR = pred_parabolic(mRG[a], mRG[a + 1], mRG[a + 2], mRG[a + 3], a - d);
+    float pB = pred_parabolic(mBY[a], mBY[a + 1], mBY[a + 2], mBY[a + 3], a - d);
 
     float dl_loc = mL[d] - pL;
-    if (rL_i < 1.25) {
+    if (rL_i < 1.35 + 0.22 * abs(sL_i)) {
       float dl_ols = mL[d] - (mL_i + float(8 - d) * sL_i);
       if (abs(dl_ols) < abs(dl_loc)) dl_loc = dl_ols;
     }
-    st.dl[d] = dl_loc;
+    if (a == d + 1) dl_loc = step_kink(mL[d], mL[d + 1], mL[d + 2], dl_loc);
+    st.dl[d] = dl_loc * kEdgeCsfL[d];
+
     float dr_loc = mRG[d] - pR, db_loc = mBY[d] - pB;
-    if (rR_i < 1.25 && rB_i < 1.25) {
+    if (rR_i < 1.35 + 0.22 * abs(sR_i) && rB_i < 1.35 + 0.22 * abs(sB_i)) {
       float dr_ols = mRG[d] - (mR_i + float(8 - d) * sR_i);
       float db_ols = mBY[d] - (mB_i + float(8 - d) * sB_i);
       if (length(vec2(dr_ols, db_ols)) < length(vec2(dr_loc, db_loc))) { dr_loc = dr_ols; db_loc = db_ols; }
     }
-    st.dc[d] = length(vec2(dr_loc, db_loc));
+    if (a == d + 1) {
+      dr_loc = step_kink(mRG[d], mRG[d + 1], mRG[d + 2], dr_loc);
+      db_loc = step_kink(mBY[d], mBY[d + 1], mBY[d + 2], db_loc);
+    }
+    st.dc[d] = length(vec2(dr_loc, db_loc)) * kEdgeCsfC[d];
 
     float vd = 0.0, va = 0.0, cov = 0.0;
     int dead_cnt = 0;
@@ -234,7 +258,7 @@ void main() {
     st.ac_ratio[d] = (sd < 0.08) ? 0.0 : ((sa > 0.35) ? min(4.0, sd / sa) : 1.0);
     st.ac_corr[d] = (sd > 0.25 && sa > 0.25) ? clamp((cov * inv_cnt) / (sd * sa), -1.0, 1.0) : 0.0;
     st.dead_frac[d] = float(dead_cnt) * inv_cnt;
-    if (abs(st.dl[d]) < 0.75 + st.ctrl_luma && st.dc[d] < 0.75 + st.ctrl_chroma && st.dead_frac[d] < 0.20) a = d;
+    if (abs(st.dl[d]) < 0.72 + st.ctrl_luma && st.dc[d] < 0.72 + st.ctrl_chroma && st.dead_frac[d] < 0.20) a = d;
   }
   segs[out_idx] = st;
 }

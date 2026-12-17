@@ -27,15 +27,15 @@ bool is_flat_matte_line(const float* jl, size_t stride, int w, int h, bool horiz
     const int px = horizontal ? u : line_idx;
     const int py = horizontal ? line_idx : u;
     const float ja = std::max(0.0f, jl[static_cast<size_t>(py) * stride + static_cast<size_t>(px)] - j_black);
-    if (ja > 4.5f) ++cnt_bright;
-    const float jc = std::min(ja, 12.0f);
+    if (ja > 2.4f) ++cnt_bright;
+    const float jc = std::min(ja, 8.0f);
     sum += jc;
     sum2 += jc * jc;
   }
-  if (cnt_bright > 6) return false;
+  if (cnt_bright > 4) return false;
   const float mean = sum / static_cast<float>(kBoundsSamples);
   const float var = std::max(0.0f, sum2 / static_cast<float>(kBoundsSamples) - mean * mean);
-  return std::sqrt(var) <= 1.6f;
+  return std::sqrt(var) <= 0.75f;
 }
 
 DirtyFrameBounds detect_bounds_jnd(const float* jl, size_t stride, int w, int h, const DirtyLinesConfig& cfg, float j_black) noexcept {
@@ -51,6 +51,7 @@ DirtyFrameBounds detect_bounds_jnd(const float* jl, size_t stride, int w, int h,
     b.raw_left = cx; b.raw_top = cy; b.raw_right = cx + cw - 1; b.raw_bottom = cy + ch - 1;
     b.crop_x = cx; b.crop_y = cy; b.crop_w = cw; b.crop_h = ch;
     b.has_matte_bars = (cx > 0 || cy > 0 || cw < w || ch < h) ? 1u : 0u;
+    b.pad0 = 1u;
     return b;
   }
   if (!cfg.auto_crop || w < 24 || h < 24) return b;
@@ -211,17 +212,20 @@ void compute_dirty_lines_segments_cpu(const color::Image3F& linear_rgb,
         cC[k] = std::hypot(mRG[v] - 0.5f * (mRG[v - 1] + mRG[v + 1]),
                            mBY[v] - 0.5f * (mBY[v - 1] + mBY[v + 1]));
       }
+      constexpr float kEdgeCsfL[4] = {0.36f, 0.42f, 0.48f, 0.52f};
+      constexpr float kEdgeCsfC[4] = {0.45f, 0.50f, 0.55f, 0.58f};
+
       DirtySegmentStats st{};
-      st.ctrl_luma = med4(cL[0], cL[1], cL[2], cL[3]) * 1.35f;
-      st.ctrl_chroma = med4(cC[0], cC[1], cC[2], cC[3]) * 1.35f;
+      st.ctrl_luma = med4(cL[0], cL[1], cL[2], cL[3]) * 0.42f * 1.35f;
+      st.ctrl_chroma = med4(cC[0], cC[1], cC[2], cC[3]) * 0.50f * 1.35f;
       st.ref_jnd_l = mL[4] - j_black;
       st.ref_nits = ref_nits_sum * inv_cnt;
 
-      // Symmetric OLS linear ramp fit over clean interior v = 4..12 (absorbs 8-bit ramp steps).
+      // Symmetric OLS linear ramp fit over clean interior v = 4..12 (absorbs 8-bit ramp steps & steep gradients).
       auto fit_ols = [](const float* arr, float& mean_i, float& slope_i, float& rmse) noexcept {
         mean_i = (arr[4] + arr[5] + arr[6] + arr[7] + arr[8] + arr[9] + arr[10] + arr[11] + arr[12]) / 9.0f;
         slope_i = std::clamp((4.0f * (arr[4] - arr[12]) + 3.0f * (arr[5] - arr[11]) +
-                              2.0f * (arr[6] - arr[10]) + (arr[7] - arr[9])) / 60.0f, -3.0f, 3.0f);
+                              2.0f * (arr[6] - arr[10]) + (arr[7] - arr[9])) / 60.0f, -24.0f, 24.0f);
         float sq = 0.0f;
         for (int v = 4; v <= 12; ++v) {
           const float e = arr[v] - (mean_i + static_cast<float>(8 - v) * slope_i);
@@ -243,25 +247,45 @@ void compute_dirty_lines_segments_cpu(const color::Image3F& linear_rgb,
           const float s1 = arr[a] - arr[a + 1];
           const float s2 = arr[a + 1] - arr[a + 2];
           const float s3 = arr[a + 2] - arr[a + 3];
-          const float cur = std::max(std::fabs(s1 - s2), std::fabs(s2 - s3));
-          const float w_col = std::clamp(1.0f - cur / 2.0f, 0.0f, 1.0f);
-          const float slp = std::clamp(0.25f * (arr[a] + arr[a + 1] - arr[a + 2] - arr[a + 3]), -3.0f, 3.0f) * w_col;
-          const float base_a = 0.5f * (arr[a] + arr[a + 1]) + 0.5f * slp;
-          return base_a + static_cast<float>(a - d) * slp;
+          const float curv = s1 - s2;
+          const float curv2 = s2 - s3;
+          const float tol = 2.0f + 0.35f * std::fabs(s1);
+          const float w_col = std::clamp(1.0f - std::max(std::fabs(curv), std::fabs(curv2)) / tol, 0.0f, 1.0f);
+          const float step = static_cast<float>(a - d);
+          const float acc = std::clamp(0.5f * (curv + curv2), -2.5f, 2.5f) * w_col;
+          const float quad = (a - d == 1)
+                                 ? (0.5f * std::clamp(curv, -2.5f, 2.5f) * w_col)
+                                 : (0.5f * step * (step - 1.0f) * acc);
+          return arr[a] + step * std::clamp(s1, -24.0f, 24.0f) * w_col + quad;
         };
+        auto step_kink = [&](const float* arr, float res) noexcept -> float {
+          if (a != d + 1) return res;
+          const float step0 = arr[d] - arr[d + 1];
+          const float step1 = arr[d + 1] - arr[d + 2];
+          if (step0 * step1 > 0.0f && std::fabs(step0) <= 1.35f * std::fabs(step1) + 0.8f) {
+            const float cap = std::max(0.0f, std::fabs(step0) - std::fabs(step1));
+            if (std::fabs(res) > cap) return (res >= 0.0f) ? cap : -cap;
+          }
+          return res;
+        };
+
         float dl_loc = mL[d] - pred(mL);
-        if (rL_i < 1.25f) {
+        if (rL_i < 1.35f + 0.22f * std::fabs(sL_i)) {
           const float dl_ols = mL[d] - (mL_i + static_cast<float>(8 - d) * sL_i);
           if (std::fabs(dl_ols) < std::fabs(dl_loc)) dl_loc = dl_ols;
         }
-        st.dl[d] = dl_loc;
+        dl_loc = step_kink(mL, dl_loc);
+        st.dl[d] = dl_loc * kEdgeCsfL[d];
+
         float dr_loc = mRG[d] - pred(mRG), db_loc = mBY[d] - pred(mBY);
-        if (rR_i < 1.25f && rB_i < 1.25f) {
+        if (rR_i < 1.35f + 0.22f * std::fabs(sR_i) && rB_i < 1.35f + 0.22f * std::fabs(sB_i)) {
           const float dr_ols = mRG[d] - (mR_i + static_cast<float>(8 - d) * sR_i);
           const float db_ols = mBY[d] - (mB_i + static_cast<float>(8 - d) * sB_i);
           if (std::hypot(dr_ols, db_ols) < std::hypot(dr_loc, db_loc)) { dr_loc = dr_ols; db_loc = db_ols; }
         }
-        st.dc[d] = std::hypot(dr_loc, db_loc);
+        dr_loc = step_kink(mRG, dr_loc);
+        db_loc = step_kink(mBY, db_loc);
+        st.dc[d] = std::hypot(dr_loc, db_loc) * kEdgeCsfC[d];
 
         float vd = 0.0f, va = 0.0f, cov = 0.0f;
         int dead_cnt = 0;
@@ -282,8 +306,8 @@ void compute_dirty_lines_segments_cpu(const color::Image3F& linear_rgb,
         st.ac_corr[d] = (sd > 0.25f && sa > 0.25f) ? std::clamp((cov * inv_cnt) / (sd * sa), -1.0f, 1.0f) : 0.0f;
         st.dead_frac[d] = static_cast<float>(dead_cnt) * inv_cnt;
 
-        const bool is_clean = (std::fabs(st.dl[d]) < 0.75f + st.ctrl_luma) &&
-                              (st.dc[d] < 0.75f + st.ctrl_chroma) &&
+        const bool is_clean = (std::fabs(st.dl[d]) < 0.72f + st.ctrl_luma) &&
+                              (st.dc[d] < 0.72f + st.ctrl_chroma) &&
                               (st.dead_frac[d] < 0.20f);
         if (is_clean) a = d;
       }
