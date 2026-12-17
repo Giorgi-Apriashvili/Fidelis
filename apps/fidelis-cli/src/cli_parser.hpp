@@ -14,7 +14,7 @@
 
 namespace fidelis::cli {
 
-enum class Command { Help, Version, Check, Band, Info, Update };
+enum class Command { Help, Version, Check, Band, Info, Gui, Update };
 
 struct ParsedArgs {
   Command cmd = Command::Help;
@@ -87,7 +87,11 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
   if (first == "check") out.cmd = Command::Check;
   else if (first == "band" || first == "banding") out.cmd = Command::Band;
   else if (first == "info") out.cmd = Command::Info;
-  else if (first == "update") {
+  else if (first == "gui") {
+    out.cmd = Command::Gui;
+    for (; i < argc; ++i) out.encodes.emplace_back(argv[i]);
+    return out;
+  } else if (first == "update") {
     out.cmd = Command::Update;
     for (; i < argc; ++i) {
       std::string_view a = argv[i];

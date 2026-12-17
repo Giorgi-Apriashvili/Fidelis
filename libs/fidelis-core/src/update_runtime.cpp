@@ -206,8 +206,10 @@ std::filesystem::path self_exe_path() {
 
 void remove_replaced_programs(const std::filesystem::path& dir) {
   std::error_code ec;
-  const auto old = dir / "fidelis.exe.old";
-  if (std::filesystem::is_regular_file(old, ec)) std::filesystem::remove(old, ec);
+  for (const char* name : {"fidelis.exe.old", "fidelis-gui.exe.old"}) {
+    const auto old = dir / name;
+    if (std::filesystem::is_regular_file(old, ec)) std::filesystem::remove(old, ec);
+  }
 }
 
 void clean_up_at_start() {
@@ -363,16 +365,44 @@ int run(bool check_only) {
       std::cerr << std::format("[ERROR] cannot extract {}\n", name);
       return exit_update_failed;
     }
-    auto old = move_aside(exe);
+    const auto dir = exe.parent_path();
+    const auto cli_dst = dir / "fidelis.exe";
+    auto old = move_aside(cli_dst);
     if (!old) { std::cerr << "[ERROR] " << old.error() << "; nothing was changed\n"; return exit_update_failed; }
-    std::filesystem::copy_file(unpacked / "fidelis.exe", exe, std::filesystem::copy_options::overwrite_existing, ec);
+    std::filesystem::copy_file(unpacked / "fidelis.exe", cli_dst, std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) {
-      restore(*old, exe);
-      std::cerr << std::format("[ERROR] cannot write {}: {}; previous version restored\n", path_to_utf8(exe), ec.message());
+      restore(*old, cli_dst);
+      std::cerr << std::format("[ERROR] cannot write {}: {}; previous version restored\n", path_to_utf8(cli_dst), ec.message());
       return exit_update_failed;
     }
-    std::cout << std::format("updated fidelis {} -> {} in {} (fidelis.exe)\n",
-                             to_string(current), to_string(rel.version), path_to_utf8(exe.parent_path()));
+    const auto gui_src = unpacked / "fidelis-gui.exe";
+    bool updated_gui = false;
+    if (std::filesystem::exists(gui_src, ec)) {
+      const auto gui_dst = dir / "fidelis-gui.exe";
+      std::optional<std::filesystem::path> old_gui;
+      if (std::filesystem::exists(gui_dst, ec)) {
+        auto mg = move_aside(gui_dst);
+        if (!mg) {
+          restore(*old, cli_dst);
+          std::cerr << "[ERROR] " << mg.error() << "; previous version restored\n";
+          return exit_update_failed;
+        }
+        old_gui = *mg;
+      }
+      std::filesystem::copy_file(gui_src, gui_dst, std::filesystem::copy_options::overwrite_existing, ec);
+      if (ec) {
+        if (old_gui) restore(*old_gui, gui_dst);
+        std::error_code e2;
+        std::filesystem::remove(cli_dst, e2);
+        restore(*old, cli_dst);
+        std::cerr << std::format("[ERROR] cannot write {}: {}; previous version restored\n", path_to_utf8(gui_dst), ec.message());
+        return exit_update_failed;
+      }
+      updated_gui = true;
+    }
+    std::cout << std::format("updated fidelis {} -> {} in {} ({})\n",
+                             to_string(current), to_string(rel.version), path_to_utf8(dir),
+                             updated_gui ? "fidelis.exe, fidelis-gui.exe" : "fidelis.exe");
     return 0;
   }
 

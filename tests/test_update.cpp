@@ -159,10 +159,12 @@ FIDELIS_TEST(same_dir_normalization_and_replaced_program_cleanup) {
   fs::create_directories(dir);
   {
     std::ofstream(dir / "fidelis.exe.old") << "old";
+    std::ofstream(dir / "fidelis-gui.exe.old") << "old_gui";
     std::ofstream(dir / "keep_me.exe.old") << "other";
   }
   remove_replaced_programs(dir);
   REQUIRE(!fs::exists(dir / "fidelis.exe.old"));
+  REQUIRE(!fs::exists(dir / "fidelis-gui.exe.old"));
   REQUIRE(fs::exists(dir / "keep_me.exe.old"));
   fs::remove_all(dir);
 }
@@ -183,9 +185,15 @@ FIDELIS_TEST(cli_e2e_portable_update_check_tamper_refusal_and_self_swap) {
   fs::create_directories(srv_dir);
 
   const fs::path inst_exe = inst_dir / "fidelis.exe";
+  const fs::path inst_gui = inst_dir / "fidelis-gui.exe";
   const fs::path new_exe = stage_dir / "fidelis.exe";
+  const fs::path new_gui = stage_dir / "fidelis-gui.exe";
   fs::copy_file(cli_src, inst_exe);
   fs::copy_file(cli_src, new_exe);
+  {
+    std::ofstream(inst_gui, std::ios::binary) << "OLD_GUI_BIN";
+    std::ofstream(new_gui, std::ios::binary) << "NEW_GUI_BIN_9900";
+  }
   // Append harmless PE overlay bytes so the replacement exe runs normally while having a new SHA-256.
   {
     std::ofstream ofs(new_exe, std::ios::binary | std::ios::app);
@@ -193,12 +201,13 @@ FIDELIS_TEST(cli_e2e_portable_update_check_tamper_refusal_and_self_swap) {
   }
   auto orig_hash = sha256_file(inst_exe);
   auto new_hash = sha256_file(new_exe);
-  REQUIRE(orig_hash.has_value() && new_hash.has_value());
+  auto new_gui_hash = sha256_file(new_gui);
+  REQUIRE(orig_hash.has_value() && new_hash.has_value() && new_gui_hash.has_value());
   REQUIRE(*orig_hash != *new_hash);
 
   const fs::path zip_path = srv_dir / "fidelis-99.0.0-windows-x64.zip";
   const std::string pack_cmd = "cd /d \"" + stage_dir.string() + "\" && \"" + cmake_bin.string() +
-                               "\" -E tar cf \"" + zip_path.string() + "\" --format=zip -- fidelis.exe";
+                               "\" -E tar cf \"" + zip_path.string() + "\" --format=zip -- fidelis.exe fidelis-gui.exe";
   auto [rc_pack, out_pack] = run_cmd_capture(pack_cmd);
   REQUIRE(rc_pack == 0);
   REQUIRE(fs::exists(zip_path));
@@ -253,12 +262,15 @@ FIDELIS_TEST(cli_e2e_portable_update_check_tamper_refusal_and_self_swap) {
   REQUIRE(out_upd.find("verified SHA-256") != std::string::npos);
   REQUIRE(out_upd.find("updated fidelis") != std::string::npos);
   REQUIRE(*sha256_file(inst_exe) == *new_hash);
+  REQUIRE(*sha256_file(inst_gui) == *new_gui_hash);
   REQUIRE(fs::exists(inst_dir / "fidelis.exe.old"));
+  REQUIRE(fs::exists(inst_dir / "fidelis-gui.exe.old"));
 
   auto [rc_ver, out_ver] = run_cmd_capture("\"" + inst_exe.string() + "\" --version");
   REQUIRE(rc_ver == 0);
   REQUIRE(out_ver.find("Fidelis ") != std::string::npos);
   REQUIRE(!fs::exists(inst_dir / "fidelis.exe.old"));
+  REQUIRE(!fs::exists(inst_dir / "fidelis-gui.exe.old"));
 
   fs::remove_all(root);
 #endif

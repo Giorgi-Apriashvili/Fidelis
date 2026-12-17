@@ -33,6 +33,7 @@ void print_help() {
       "  fidelis check  <source> <enc1> [enc2 ...] [options]\n"
       "  fidelis band   <input1> [input2 ...] [options]\n"
       "  fidelis info   <input>  [--decoder auto|avs|ffmpeg|y4m]\n"
+      "  fidelis gui    [file1 file2 ...]\n"
       "  fidelis update [--check]\n\n"
       "Common Options:\n"
       "  --json <file>               Export structured metrics, ranges & worst scenes to JSON\n"
@@ -92,66 +93,12 @@ int run_info(const cli::ParsedArgs& args) {
 }
 
 std::string current_local_timestamp() {
-  const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-  std::tm tm_local{};
-#ifdef _WIN32
-  localtime_s(&tm_local, &now);
-#else
-  localtime_r(&now, &tm_local);
-#endif
-  return std::format("{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}",
-                     tm_local.tm_year + 1900, tm_local.tm_mon + 1, tm_local.tm_mday,
-                     tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec);
+  return grading::current_local_timestamp();
 }
 
 std::string format_human_report(const std::filesystem::path& source_path,
                                 const grading::GradeSessionResult& res) {
-  std::ostringstream o;
-  const auto& m = res.source_meta;
-  o << "=====================================================================================\n";
-  o << std::format("Fidelis v{} | Source: {} ({}x{}, {:.3f} fps, {}-bit, {})\n",
-                   FIDELIS_VERSION, source_path.filename().string(), m.width, m.height, m.fps(),
-                   m.bit_depth, res.source_backend);
-  o << std::format("Compute: {} | Content Profile: {} | Evaluated: {} frames\n",
-                   res.compute_backend, metrics::grain_regime_name(res.dominant_regime),
-                   res.frames_evaluated);
-  o << std::format("Date: {}\n", current_local_timestamp());
-  o << "=====================================================================================\n";
-
-  for (const auto& r : res.reports) {
-    for (const auto& w : r.warnings) {
-      o << std::format("[WARN] [{}] {}\n", r.encode_path, w);
-    }
-  }
-
-  o << std::format("\n{:<4} {:<24} {:>8}  {:<28} {:>7} {:>11} {:>6} {:>6} {:>6} {:>5}\n",
-                   "Rank", "Encode", "Score", "Verdict Tier", "CVVDP",
-                   "SSIMU2(M/P5)", "Grain", "Shad%", "Peak", "Band");
-  o << std::string(113, '-') << "\n";
-
-  for (size_t i = 0; i < res.reports.size(); ++i) {
-    const auto& r = res.reports[i];
-    std::string label = r.encode_path;
-    if (label.size() > 24) label = label.substr(0, 21) + "...";
-    o << std::format("#{:<3} {:<24} {:>8.2f}  {:<28} {:>7.3f} {:>5.1f}/{:<5.1f} {:>6.1f} {:>5.1f}% {:>6.2f} {:>5.2f}\n",
-                     i + 1, label, r.transparency_score,
-                     grading::transparency_tier_name(r.tier), r.cvvdp_jod_mean,
-                     r.ssimulacra2_mean, r.ssimulacra2_p5, r.grain_fidelity_mean,
-                     r.shadow_grain_retention * 100.0, r.butteraugli_peak_p99, r.banding_intro_jnd);
-  }
-
-  o << "\nWorst Scene Windows (Diagnostic Breakdown):\n";
-  for (const auto& r : res.reports) {
-    o << std::format("  {}\n", r.encode_path);
-    int shown = 0;
-    for (const auto& ww : r.worst_windows) {
-      if (shown++ >= 3) break;
-      o << std::format("    [{} | frames {:>5}-{:<5}] score {:>6.2f} - {}\n",
-                       cli::format_timestamp(ww.start_sec), ww.start_frame, ww.end_frame,
-                       ww.window_score, ww.diagnosis);
-    }
-  }
-  return o.str();
+  return grading::format_check_human_report(source_path.filename().string(), res, current_local_timestamp());
 }
 
 int run_check(cli::ParsedArgs& args) {
@@ -178,18 +125,13 @@ int run_check(cli::ParsedArgs& args) {
 
   if (args.write_log) {
     const auto log_path = cli::resolve_log_path(args);
-    std::error_code ec;
-    if (log_path.has_parent_path()) {
-      std::filesystem::create_directories(log_path.parent_path(), ec);
-    }
-    const bool had_content =
-        std::filesystem::exists(log_path, ec) && !ec && std::filesystem::file_size(log_path, ec) > 0 && !ec;
-    std::ofstream ofs(log_path, std::ios::out | std::ios::app);
-    if (!ofs || (had_content && !(ofs << "\n")) || !(ofs << report_text)) {
-      std::cerr << "[ERROR] Failed to write log report: " << log_path.string() << "\n";
+    bool appended = false;
+    auto ok = grading::append_log_report_file(log_path, report_text, appended);
+    if (!ok) {
+      std::cerr << "[ERROR] " << ok.error() << "\n";
       return 1;
     }
-    std::cout << (had_content ? "\nLog report appended to: " : "\nLog report written to: ")
+    std::cout << (appended ? "\nLog report appended to: " : "\nLog report written to: ")
               << log_path.string() << "\n";
   }
 
@@ -239,16 +181,13 @@ int run_band(cli::ParsedArgs& args) {
 
   if (args.write_log) {
     const auto log_path = cli::resolve_log_path(args);
-    std::error_code ec;
-    if (log_path.has_parent_path()) std::filesystem::create_directories(log_path.parent_path(), ec);
-    const bool had_content =
-        std::filesystem::exists(log_path, ec) && !ec && std::filesystem::file_size(log_path, ec) > 0 && !ec;
-    std::ofstream ofs(log_path, std::ios::out | std::ios::app);
-    if (!ofs || (had_content && !(ofs << "\n")) || !(ofs << report_text)) {
-      std::cerr << "[ERROR] Failed to write log report: " << log_path.string() << "\n";
+    bool appended = false;
+    auto ok = grading::append_log_report_file(log_path, report_text, appended);
+    if (!ok) {
+      std::cerr << "[ERROR] " << ok.error() << "\n";
       return 1;
     }
-    std::cout << (had_content ? "\nLog report appended to: " : "\nLog report written to: ")
+    std::cout << (appended ? "\nLog report appended to: " : "\nLog report written to: ")
               << log_path.string() << "\n";
   }
 
@@ -292,6 +231,40 @@ int run_band(cli::ParsedArgs& args) {
   return 0;
 }
 
+int run_gui(const cli::ParsedArgs& args) {
+#ifndef _WIN32
+  (void)args;
+  std::cerr << "[ERROR] `fidelis gui` is currently available on Windows only.\n";
+  return 1;
+#else
+  const auto self = core::update::self_exe_path();
+  auto gui_exe = self.parent_path() / "fidelis-gui.exe";
+  std::error_code ec;
+  if (!std::filesystem::exists(gui_exe, ec)) {
+    const auto dev_gui = self.parent_path().parent_path() / "fidelis-gui" / "fidelis-gui.exe";
+    if (std::filesystem::exists(dev_gui, ec)) gui_exe = dev_gui;
+  }
+  if (!std::filesystem::exists(gui_exe, ec)) {
+    std::cerr << "[ERROR] Could not find fidelis-gui.exe next to fidelis.exe (" << gui_exe.string() << ")\n";
+    return 1;
+  }
+  std::wstring cmd = L"\"" + gui_exe.native() + L"\"";
+  for (const auto& p : args.encodes) {
+    cmd += L" \"" + p.native() + L"\"";
+  }
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+    std::cerr << "[ERROR] Failed to launch fidelis-gui.exe (Win32 error " << GetLastError() << ")\n";
+    return 1;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return 0;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -311,6 +284,7 @@ int main(int argc, char** argv) {
     case cli::Command::Info: return run_info(*parsed);
     case cli::Command::Check: return run_check(*parsed);
     case cli::Command::Band: return run_band(*parsed);
+    case cli::Command::Gui: return run_gui(*parsed);
     case cli::Command::Update: return core::update::run(parsed->update_check_only);
   }
   return 0;
