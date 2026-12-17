@@ -35,7 +35,11 @@ Source: "@FIDELIS_STAGE_DIR_NATIVE@\fidelis.exe"; DestDir: "{app}\bin"; Flags: i
 Source: "@FIDELIS_STAGE_DIR_NATIVE@\fidelis-gui.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "@FIDELIS_STAGE_DIR_NATIVE@\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "@FIDELIS_STAGE_DIR_NATIVE@\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "@FIDELIS_STAGE_DIR_NATIVE@\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "@FIDELIS_STAGE_DIR_NATIVE@\assets\fidelis-icon.png"; DestDir: "{app}\assets"; Flags: ignoreversion
+#if FileExists("@FIDELIS_STAGE_DIR_NATIVE@\vendor\avisynth\AviSynth.dll") || FileExists("@FIDELIS_STAGE_DIR_NATIVE@\vendor\ffmpeg\ffmpeg.exe")
+Source: "@FIDELIS_STAGE_DIR_NATIVE@\vendor\*"; DestDir: "{app}\bin\vendor"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 
 [Icons]
 Name: "{userprograms}\Fidelis"; Filename: "{app}\bin\fidelis-gui.exe"; WorkingDir: "{app}\bin"
@@ -48,6 +52,10 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 [UninstallDelete]
 Type: files; Name: "{app}\bin\fidelis.exe.old"
 Type: files; Name: "{app}\bin\fidelis-gui.exe.old"
+Type: dirifempty; Name: "{app}\bin\vendor\avisynth"
+Type: dirifempty; Name: "{app}\bin\vendor\ffms2"
+Type: dirifempty; Name: "{app}\bin\vendor\ffmpeg"
+Type: dirifempty; Name: "{app}\bin\vendor"
 Type: dirifempty; Name: "{app}\bin"
 Type: dirifempty; Name: "{app}\assets"
 

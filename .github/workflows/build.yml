@@ -122,8 +122,15 @@ jobs:
       - name: Test
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
 
-      # Inno Setup 6 is preinstalled on windows-latest, so dist produces both .zip and -setup.exe.
-      - name: Package (portable zip + Inno Setup installer)
+      # Fetch fallback runtime binaries (AviSynth+, FFMS2, FFmpeg/FFprobe) into vendor\ subfolder
+      # for the installer and -full.zip while keeping the update .zip slim (~1.5 MB).
+      - name: Fetch bundled fallback runtime (vendor\)
+        if: matrix.preset == 'msvc-release'
+        shell: pwsh
+        run: pwsh -NoProfile -File cmake/fetch_vendor_runtime.ps1 -OutDir build/msvc-release/vendor
+
+      # Inno Setup 6 is preinstalled on windows-latest, so dist produces slim .zip, -full.zip, and -setup.exe.
+      - name: Package (portable zip + full bundle + Inno Setup installer)
         if: matrix.preset == 'msvc-release'
         run: cmake --build --preset msvc-release --target dist
 

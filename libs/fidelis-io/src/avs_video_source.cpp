@@ -1,4 +1,5 @@
 #include "fidelis/io/avisynth_c_abi.hpp"
+#include "fidelis/io/runtime_paths.hpp"
 #include "fidelis/io/video_source.hpp"
 
 #include <cstring>
@@ -17,7 +18,7 @@ const AvsLibrary& load_avisynth() {
   static AvsLibrary lib = []() {
     AvsLibrary out;
 #ifdef _WIN32
-    HMODULE mod = LoadLibraryW(L"avisynth.dll");
+    HMODULE mod = static_cast<HMODULE>(load_avisynth_dll());
     if (!mod) return out;
     auto bind = [mod]<typename Fn>(Fn& fn, const char* name) -> bool {
       fn = reinterpret_cast<Fn>(GetProcAddress(mod, name));
@@ -246,6 +247,15 @@ std::expected<std::unique_ptr<IVideoSource>, std::string> finalize_clip(
   return std::make_unique<AvsVideoSource>(env, clip, meta, std::move(desc));
 }
 
+void maybe_autoload_bundled_ffms2(const AvsLibrary& lib, AVS_ScriptEnvironment* env) {
+  if (!env || lib.function_exists(env, "FFVideoSource")) return;
+  const auto dll = find_bundled_ffms2_dll();
+  if (dll.empty()) return;
+  const std::string dll_str = dll.string();
+  AVS_Value loaded = lib.invoke(env, "LoadPlugin", make_string(dll_str.c_str()), nullptr);
+  lib.release_value(loaded);
+}
+
 }  // namespace
 
 std::expected<std::unique_ptr<IVideoSource>, std::string> open_avs_script(
@@ -254,6 +264,7 @@ std::expected<std::unique_ptr<IVideoSource>, std::string> open_avs_script(
   if (!lib.loaded()) return std::unexpected("avisynth.dll could not be loaded");
   AVS_ScriptEnvironment* env = lib.create_script_environment(AVS_INTERFACE_V6);
   if (!env) return std::unexpected("Failed to create AviSynth+ script environment");
+  maybe_autoload_bundled_ffms2(lib, env);
   auto abs_path = std::filesystem::absolute(path);
   auto parent_str = abs_path.parent_path().string();
   if (!parent_str.empty()) lib.set_working_dir(env, parent_str.c_str());
@@ -284,6 +295,7 @@ std::expected<std::unique_ptr<IVideoSource>, std::string> open_container_via_avs
   for (const auto& t : tries) {
     AVS_ScriptEnvironment* env = lib.create_script_environment(AVS_INTERFACE_V6);
     if (!env) continue;
+    if (std::strcmp(t.fn, "FFVideoSource") == 0) maybe_autoload_bundled_ffms2(lib, env);
     if (!lib.function_exists(env, t.fn)) {
       lib.delete_script_environment(env);
       continue;

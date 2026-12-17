@@ -61,7 +61,7 @@ if(WIN32)
 endif()
 add_subdirectory(tests)
 
-install(FILES README.md LICENSE DESTINATION .)
+install(FILES README.md LICENSE THIRD_PARTY_NOTICES.txt DESTINATION .)
 install(FILES assets/fidelis-icon.png DESTINATION assets)
 
 if(WIN32)
@@ -87,6 +87,9 @@ if(WIN32)
   set(FIDELIS_DIST_DIR "${CMAKE_BINARY_DIR}/dist")
   set(FIDELIS_STAGE_DIR "${FIDELIS_DIST_DIR}/stage")
   set(FIDELIS_ZIP "${FIDELIS_DIST_DIR}/fidelis-${PROJECT_VERSION}-windows-x64.zip")
+  set(FIDELIS_FULL_ZIP "${FIDELIS_DIST_DIR}/fidelis-${PROJECT_VERSION}-windows-x64-full.zip")
+  set(FIDELIS_VENDOR_DIR "${CMAKE_BINARY_DIR}/vendor" CACHE PATH
+      "Optional vendor fallback runtime directory (avisynth/ffms2/ffmpeg) bundled into installer and -full.zip")
 
   file(TO_NATIVE_PATH "${FIDELIS_DIST_DIR}" FIDELIS_DIST_DIR_NATIVE)
   file(TO_NATIVE_PATH "${FIDELIS_STAGE_DIR}" FIDELIS_STAGE_DIR_NATIVE)
@@ -104,28 +107,38 @@ if(WIN32)
     "${FIDELIS_STAGE_DIR}/fidelis-gui.exe"
     "${FIDELIS_STAGE_DIR}/README.md"
     "${FIDELIS_STAGE_DIR}/LICENSE"
+    "${FIDELIS_STAGE_DIR}/THIRD_PARTY_NOTICES.txt"
     "${FIDELIS_STAGE_DIR}/assets/fidelis-icon.png")
   add_custom_command(OUTPUT ${FIDELIS_STAGED}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${FIDELIS_STAGE_DIR}/assets"
     COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:fidelis>" "$<TARGET_FILE:fidelis-gui>"
             "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
             "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+            "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt"
             "${FIDELIS_STAGE_DIR}"
     COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/assets/fidelis-icon.png"
             "${FIDELIS_STAGE_DIR}/assets"
     DEPENDS fidelis fidelis-gui "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
             "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+            "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.txt"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/fidelis-icon.png"
     COMMENT "Staging Fidelis release files"
     VERBATIM)
   add_custom_command(OUTPUT "${FIDELIS_ZIP}"
     COMMAND ${CMAKE_COMMAND} -E tar cf "${FIDELIS_ZIP}" --format=zip --
-            fidelis.exe fidelis-gui.exe README.md LICENSE assets/fidelis-icon.png
+            fidelis.exe fidelis-gui.exe README.md LICENSE THIRD_PARTY_NOTICES.txt assets/fidelis-icon.png
     WORKING_DIRECTORY "${FIDELIS_STAGE_DIR}"
     DEPENDS ${FIDELIS_STAGED}
     COMMENT "Packing ${FIDELIS_ZIP}"
     VERBATIM)
   add_custom_target(dist DEPENDS "${FIDELIS_ZIP}")
+  add_custom_command(TARGET dist POST_BUILD
+    COMMAND ${CMAKE_COMMAND}
+            "-DVENDOR_DIR=${FIDELIS_VENDOR_DIR}"
+            "-DSTAGE_DIR=${FIDELIS_STAGE_DIR}"
+            "-DFULL_ZIP=${FIDELIS_FULL_ZIP}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage_vendor_dist.cmake"
+    VERBATIM)
 
   if(FIDELIS_ISCC)
     add_custom_command(TARGET dist POST_BUILD

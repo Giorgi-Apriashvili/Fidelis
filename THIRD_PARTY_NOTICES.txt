@@ -1,0 +1,38 @@
+Fidelis - Third-Party Software Notices
+======================================
+
+Fidelis itself (fidelis.exe, fidelis-gui.exe, and all in-tree libraries) is
+licensed under the MIT License (see LICENSE).
+
+Full installer and "-full.zip" distributions may optionally bundle unmodified
+third-party fallback binaries under the `vendor\` subfolder. Fidelis always
+prefers system-installed AviSynth+, autoloaded FFMS2, and FFmpeg/FFprobe on
+your PATH first, falling back to `vendor\` only when they are not installed.
+
+-------------------------------------------------------------------------------
+1. AviSynth+ (vendor\avisynth\AviSynth.dll)
+-------------------------------------------------------------------------------
+Project:  https://github.com/AviSynth/AviSynthPlus
+License:  GNU General Public License v2.0 or later (GPL-2.0-or-later)
+Source:   https://github.com/AviSynth/AviSynthPlus/releases/tag/v3.7.3
+Usage:    Loaded dynamically at runtime via the AviSynth+ C API only when no
+          system AviSynth.dll is installed.
+
+-------------------------------------------------------------------------------
+2. FFMS2 / FFmpegSource2 (vendor\ffms2\ffms2.dll)
+-------------------------------------------------------------------------------
+Project:  https://github.com/FFMS/ffms2
+License:  MIT License (FFMS2) statically linked with FFmpeg (LGPL-2.1+ / GPL-2.0+)
+Source:   https://github.com/FFMS/ffms2/releases/tag/5.0
+Usage:    Loaded via AviSynth+ LoadPlugin only when FFVideoSource is not already
+          available in the user's AviSynth+ plugins folder.
+
+-------------------------------------------------------------------------------
+3. FFmpeg & FFprobe (vendor\ffmpeg\ffmpeg.exe, vendor\ffmpeg\ffprobe.exe)
+-------------------------------------------------------------------------------
+Project:  https://ffmpeg.org/
+Builds:   https://github.com/BtbN/FFmpeg-Builds (or Chocolatey upstream release)
+License:  GNU General Public License v2.0+ / LGPL-2.1+ (see FFmpeg LICENSE)
+Source:   https://ffmpeg.org/download.html
+Usage:    Invoked as separate child processes only when ffmpeg/ffprobe are not
+          present on the user's PATH.

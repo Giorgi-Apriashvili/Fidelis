@@ -1,3 +1,4 @@
+#include "fidelis/io/runtime_paths.hpp"
 #include "fidelis/io/video_source.hpp"
 
 #include <algorithm>
@@ -146,13 +147,16 @@ std::expected<core::VideoMetadata, std::string> ffprobe_metadata_silent(const st
   const auto abs = std::filesystem::absolute(path);
   std::vector<uint8_t> raw;
 #ifdef _WIN32
-  const std::wstring cmd = L"ffprobe -v quiet -print_format json -show_format -show_streams -select_streams v:0 " +
+  const std::wstring ffprobe_exe = resolve_media_tool_wide(L"ffprobe");
+  const std::wstring cmd = quote_w(ffprobe_exe) +
+                           L" -v quiet -print_format json -show_format -show_streams -select_streams v:0 " +
                            quote_w(abs.native());
   if (!run_silent_pipe_bytes(cmd, raw)) {
     return std::unexpected("ffprobe failed to inspect container: " + path.string());
   }
 #else
-  const std::string cmd = "ffprobe -v quiet -print_format json -show_format -show_streams -select_streams v:0 \"" +
+  const std::string cmd = "\"" + resolve_media_tool_utf8("ffprobe") +
+                          "\" -v quiet -print_format json -show_format -show_streams -select_streams v:0 \"" +
                           abs.string() + "\"";
   if (!run_silent_pipe_bytes(cmd, raw)) {
     return std::unexpected("ffprobe failed to inspect container: " + path.string());
@@ -226,15 +230,16 @@ class FfmpegSeekPreviewSource final : public IVideoSource {
 
     std::vector<uint8_t> raw;
 #ifdef _WIN32
-    const std::wstring cmd = L"ffmpeg -nostdin -v quiet -ss " + utf8_to_w(std::format("{:.4f}", sec)) +
+    const std::wstring ffmpeg_exe = resolve_media_tool_wide(L"ffmpeg");
+    const std::wstring cmd = quote_w(ffmpeg_exe) + L" -nostdin -v quiet -ss " + utf8_to_w(std::format("{:.4f}", sec)) +
                              L" -i " + quote_w(path_.native()) +
                              L" -frames:v 1 -f rawvideo -pix_fmt " + utf8_to_w(out_pix) + L" -";
     if (!run_silent_pipe_bytes(cmd, raw, need_bytes) || raw.size() < need_bytes) {
       return std::unexpected("FFmpeg preview seek failed at frame " + std::to_string(frame_index));
     }
 #else
-    const std::string cmd = std::format("ffmpeg -nostdin -v quiet -ss {:.4f} -i \"{}\" -frames:v 1 -f rawvideo -pix_fmt {} -",
-                                        sec, path_.string(), out_pix);
+    const std::string cmd = std::format("\"{}\" -nostdin -v quiet -ss {:.4f} -i \"{}\" -frames:v 1 -f rawvideo -pix_fmt {} -",
+                                        resolve_media_tool_utf8("ffmpeg"), sec, path_.string(), out_pix);
     if (!run_silent_pipe_bytes(cmd, raw, need_bytes) || raw.size() < need_bytes) {
       return std::unexpected("FFmpeg preview seek failed at frame " + std::to_string(frame_index));
     }

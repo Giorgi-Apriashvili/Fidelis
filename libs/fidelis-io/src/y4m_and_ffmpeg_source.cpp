@@ -1,3 +1,4 @@
+#include "fidelis/io/runtime_paths.hpp"
 #include "fidelis/io/video_source.hpp"
 
 #include <algorithm>
@@ -110,6 +111,14 @@ class Y4mVideoSource final : public IVideoSource {
   std::vector<std::streamoff> offsets_;
 };
 
+std::string build_popen_cmd(const std::string& exe, const std::string& args) {
+#ifdef _WIN32
+  return "\"\"" + exe + "\" " + args + "\"";
+#else
+  return "\"" + exe + "\" " + args;
+#endif
+}
+
 std::string run_pipe_text(const std::string& cmd) {
   std::string out;
   FILE* fp = _popen(cmd.c_str(), "r");
@@ -147,9 +156,10 @@ class FfmpegStreamSource final : public IVideoSource {
   static std::expected<std::unique_ptr<IVideoSource>, std::string> open(
       const std::filesystem::path& path) {
     auto abs = std::filesystem::absolute(path).string();
-    std::string probe_cmd =
-        "ffprobe -v quiet -print_format json -show_format -show_streams -select_streams v:0 " +
-        quote_cmd(abs);
+    const std::string ffprobe_exe = resolve_media_tool_utf8("ffprobe");
+    std::string probe_cmd = build_popen_cmd(
+        ffprobe_exe,
+        "-v quiet -print_format json -show_format -show_streams -select_streams v:0 " + quote_cmd(abs));
     std::string j = run_pipe_text(probe_cmd);
     core::VideoMetadata m;
     m.width = extract_json_int(j, "width");
@@ -200,8 +210,9 @@ class FfmpegStreamSource final : public IVideoSource {
   std::expected<void, std::string> read_frame(int frame_index, core::PlanarFrame& out) override {
     if (!pipe_ || frame_index < next_frame_) {
       close_pipe();
-      std::string cmd = "ffmpeg -nostdin -v quiet -i " + quote_cmd(path_) +
-                        " -f rawvideo -pix_fmt " + out_pix_ + " -";
+      const std::string ffmpeg_exe = resolve_media_tool_utf8("ffmpeg");
+      std::string cmd = build_popen_cmd(
+          ffmpeg_exe, "-nostdin -v quiet -i " + quote_cmd(path_) + " -f rawvideo -pix_fmt " + out_pix_ + " -");
       pipe_ = _popen(cmd.c_str(), "rb");
       if (!pipe_) return std::unexpected("Failed to spawn ffmpeg decoder");
       next_frame_ = 0;

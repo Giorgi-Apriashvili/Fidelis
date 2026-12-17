@@ -1,4 +1,5 @@
 #include "fidelis/io/preflight.hpp"
+#include "fidelis/io/runtime_paths.hpp"
 #include "fidelis/io/video_source.hpp"
 #include "fidelis_test.hpp"
 
@@ -151,4 +152,37 @@ FIDELIS_TEST(mkv_container_decode_auto_and_ffmpeg_fallback) {
   std::filesystem::remove(y4m, ec);
   std::filesystem::remove(mkv, ec);
   std::filesystem::remove(idx, ec);
+}
+
+FIDELIS_TEST(runtime_vendor_fallback_prefers_path_first) {
+  std::error_code ec;
+  const auto root = std::filesystem::temp_directory_path() / "fidelis vendor test dir";
+  std::filesystem::remove_all(root, ec);
+  const auto vendor = root / "vendor";
+  std::filesystem::create_directories(vendor / "ffmpeg", ec);
+  std::filesystem::create_directories(vendor / "ffms2", ec);
+
+  const auto dummy_ffmpeg = vendor / "ffmpeg" / "ffmpeg.exe";
+  const auto dummy_mock = vendor / "ffmpeg" / "fidelis_mock_probe.exe";
+  const auto dummy_ffms2 = vendor / "ffms2" / "ffms2.dll";
+  {
+    std::ofstream(dummy_ffmpeg) << "stub";
+    std::ofstream(dummy_mock) << "stub";
+    std::ofstream(dummy_ffms2) << "stub";
+  }
+
+  set_vendor_root_override_for_test(vendor);
+  REQUIRE(find_vendor_root() == vendor);
+  REQUIRE(find_bundled_ffms2_dll() == dummy_ffms2);
+
+  // Real ffmpeg on PATH must beat the bundled vendor stub
+  const std::string resolved_ff = resolve_media_tool_utf8("ffmpeg");
+  REQUIRE(resolved_ff != dummy_ffmpeg.string());
+
+  // A tool NOT on PATH must fall back cleanly to <vendor>/ffmpeg/<tool>.exe (including spaces in path)
+  const std::string resolved_mock = resolve_media_tool_utf8("fidelis_mock_probe");
+  REQUIRE(resolved_mock == dummy_mock.string());
+
+  set_vendor_root_override_for_test({});
+  std::filesystem::remove_all(root, ec);
 }
