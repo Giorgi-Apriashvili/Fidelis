@@ -1,0 +1,215 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct BoundsData {
+  int raw_left, raw_top, raw_right, raw_bottom;
+  int crop_x, crop_y, crop_w, crop_h;
+  uint is_dark_fade, has_matte_bars, pad0, pad1;
+};
+
+struct SegData {
+  float dl[4];
+  float dc[4];
+  float ac_ratio[4];
+  float ac_corr[4];
+  float dead_frac[4];
+  float ctrl_luma;
+  float ctrl_chroma;
+  float ref_jnd_l;
+  float ref_nits;
+};
+
+layout(std430, binding = 0) readonly buffer InJnd { float jnd[]; };
+layout(std430, binding = 1) readonly buffer InNits { float nits[]; };
+layout(std430, binding = 2) buffer OutBounds { BoundsData bounds[]; };
+layout(std430, binding = 3) writeonly buffer OutGrid { float grid[]; };
+layout(std430, binding = 4) writeonly buffer OutSegs { SegData segs[]; };
+
+layout(push_constant) uniform Push {
+  uint width, height, max_segs, frame_slot;
+  uint mode, auto_crop;
+  int fixed_x, fixed_y, fixed_w, fixed_h;
+  float j_black;
+  uint pad0;
+} pc;
+
+float med4(float a, float b, float c, float d) {
+  float mn = min(min(a, b), min(c, d));
+  float mx = max(max(a, b), max(c, d));
+  return 0.5 * (a + b + c + d - mn - mx);
+}
+
+bool is_flat_matte(bool horiz, int line_idx) {
+  int w = int(pc.width), h = int(pc.height);
+  int span = horiz ? w : h;
+  int lo = (span * 8) / 100;
+  int hi = max(lo + 1, (span * 92) / 100);
+  int cnt = 0;
+  float sum = 0.0, sum2 = 0.0;
+  for (int k = 0; k < 64; ++k) {
+    int u = lo + ((hi - lo - 1) * k) / 63;
+    int px = horiz ? u : line_idx;
+    int py = horiz ? line_idx : u;
+    float ja = max(0.0, jnd[uint(py) * pc.width + uint(px)] - pc.j_black);
+    if (ja > 4.5) ++cnt;
+    float jc = min(ja, 12.0);
+    sum += jc;
+    sum2 += jc * jc;
+  }
+  if (cnt > 6) return false;
+  float mean = sum / 64.0;
+  float var = max(0.0, sum2 / 64.0 - mean * mean);
+  return sqrt(var) <= 1.6;
+}
+
+ivec2 edge_coord(uint e, BoundsData b, int u, int v) {
+  if (e == 0u) return ivec2(b.crop_x + v, b.crop_y + u);
+  if (e == 1u) return ivec2(b.crop_x + u, b.crop_y + v);
+  if (e == 2u) return ivec2(b.crop_x + b.crop_w - 1 - v, b.crop_y + u);
+  return ivec2(b.crop_x + u, b.crop_y + b.crop_h - 1 - v);
+}
+
+void run_bounds_and_grid() {
+  uint tid = gl_LocalInvocationID.x;
+  int w = int(pc.width), h = int(pc.height);
+  if (tid < 16u) {
+    int gy = int(tid / 4u), gx = int(tid % 4u);
+    float acc = 0.0;
+    for (int sy = 0; sy < 8; ++sy) {
+      int py = clamp(((gy * 8 + sy) * h) / 32, 0, h - 1);
+      for (int sx = 0; sx < 8; ++sx) {
+        int px = clamp(((gx * 8 + sx) * w) / 32, 0, w - 1);
+        acc += jnd[uint(py) * pc.width + uint(px)];
+      }
+    }
+    grid[pc.frame_slot * 16u + tid] = acc / 64.0;
+  }
+  if (tid != 0u) return;
+
+  BoundsData b;
+  b.raw_left = 0; b.raw_top = 0; b.raw_right = w - 1; b.raw_bottom = h - 1;
+  b.crop_x = 0; b.crop_y = 0; b.crop_w = w; b.crop_h = h;
+  b.is_dark_fade = 0u; b.has_matte_bars = 0u; b.pad0 = 0u; b.pad1 = 0u;
+
+  if (pc.fixed_w > 0 && pc.fixed_h > 0) {
+    int cx = clamp(pc.fixed_x, 0, max(0, w - 1));
+    int cy = clamp(pc.fixed_y, 0, max(0, h - 1));
+    int cw = clamp(pc.fixed_w, 1, w - cx);
+    int ch = clamp(pc.fixed_h, 1, h - cy);
+    b.raw_left = cx; b.raw_top = cy; b.raw_right = cx + cw - 1; b.raw_bottom = cy + ch - 1;
+    b.crop_x = cx; b.crop_y = cy; b.crop_w = cw; b.crop_h = ch;
+    b.has_matte_bars = (cx > 0 || cy > 0 || cw < w || ch < h) ? 1u : 0u;
+  } else if (pc.auto_crop != 0u && w >= 24 && h >= 24) {
+    int top = 0, bot = h - 1, lft = 0, rgt = w - 1;
+    while (top < h / 2 && is_flat_matte(true, top)) ++top;
+    while (bot > top && is_flat_matte(true, bot)) --bot;
+    while (lft < w / 2 && is_flat_matte(false, lft)) ++lft;
+    while (rgt > lft && is_flat_matte(false, rgt)) --rgt;
+    if ((bot - top + 1) < h / 3 || (rgt - lft + 1) < w / 3) {
+      b.is_dark_fade = 1u;
+    } else {
+      int mt = (top >= 6) ? top : 0;
+      int mb = ((h - 1 - bot) >= 6) ? (h - 1 - bot) : 0;
+      int ml = (lft >= 6) ? lft : 0;
+      int mr = ((w - 1 - rgt) >= 6) ? (w - 1 - rgt) : 0;
+      b.raw_top = mt; b.raw_bottom = h - 1 - mb; b.raw_left = ml; b.raw_right = w - 1 - mr;
+      int ct = (mt / 2) * 2, cb = (mb / 2) * 2, cl = (ml / 2) * 2, cr = (mr / 2) * 2;
+      b.crop_x = cl; b.crop_y = ct;
+      b.crop_w = max(16, w - cl - cr);
+      b.crop_h = max(16, h - ct - cb);
+      b.has_matte_bars = (ct > 0 || cb > 0 || cl > 0 || cr > 0) ? 1u : 0u;
+    }
+  }
+  bounds[pc.frame_slot] = b;
+}
+
+void main() {
+  if (pc.mode == 0u) { run_bounds_and_grid(); return; }
+  uint e = gl_WorkGroupID.y;
+  uint s = gl_GlobalInvocationID.x;
+  if (e >= 4u || s >= pc.max_segs) return;
+  uint out_idx = (pc.frame_slot * 4u + e) * pc.max_segs + s;
+
+  SegData st;
+  for (int i = 0; i < 4; ++i) {
+    st.dl[i] = 0.0; st.dc[i] = 0.0; st.ac_ratio[i] = 0.0; st.ac_corr[i] = 0.0; st.dead_frac[i] = 0.0;
+  }
+  st.ctrl_luma = 0.0; st.ctrl_chroma = 0.0; st.ref_jnd_l = 0.0; st.ref_nits = 0.0;
+
+  BoundsData b = bounds[pc.frame_slot];
+  int len = (e == 1u || e == 3u) ? b.crop_w : b.crop_h;
+  int dep = (e == 1u || e == 3u) ? b.crop_h : b.crop_w;
+  int nsegs = min(int(pc.max_segs), max(1, len / 32));
+  if (len < 8 || dep < 16 || int(s) >= nsegs) { segs[out_idx] = st; return; }
+
+  uint n = pc.width * pc.height;
+  int u0 = int(s) * 32;
+  int u1 = (int(s) + 1 == nsegs) ? len : min(len, u0 + 32);
+  int cnt = max(1, u1 - u0);
+  float inv_cnt = 1.0 / float(cnt);
+
+  float mL[14], mRG[14], mBY[14];
+  float ref_nits_sum = 0.0;
+  for (int v = 0; v < 14; ++v) {
+    float sL = 0.0, sRG = 0.0, sBY = 0.0;
+    for (int u = u0; u < u1; ++u) {
+      ivec2 p = edge_coord(e, b, u, v);
+      uint idx = uint(p.y) * pc.width + uint(p.x);
+      sL += jnd[idx]; sRG += jnd[n + idx]; sBY += jnd[2u * n + idx];
+      if (v == 4) ref_nits_sum += nits[idx];
+    }
+    mL[v] = sL * inv_cnt; mRG[v] = sRG * inv_cnt; mBY[v] = sBY * inv_cnt;
+  }
+
+  float cL[4], cC[4];
+  int vc[4] = int[4](6, 8, 10, 12);
+  for (int k = 0; k < 4; ++k) {
+    int v = vc[k];
+    cL[k] = abs(mL[v] - 0.5 * (mL[v - 1] + mL[v + 1]));
+    cC[k] = length(vec2(mRG[v] - 0.5 * (mRG[v - 1] + mRG[v + 1]),
+                        mBY[v] - 0.5 * (mBY[v - 1] + mBY[v + 1])));
+  }
+  st.ctrl_luma = med4(cL[0], cL[1], cL[2], cL[3]) * 1.35;
+  st.ctrl_chroma = med4(cC[0], cC[1], cC[2], cC[3]) * 1.35;
+  st.ref_jnd_l = mL[4] - pc.j_black;
+  st.ref_nits = ref_nits_sum * inv_cnt;
+
+  int a = 4;
+  for (int d = 3; d >= 0; --d) {
+    float s1L = mL[a] - mL[a + 1], s2L = mL[a + 1] - mL[a + 2], s3L = mL[a + 2] - mL[a + 3];
+    float wL = clamp(1.0 - max(abs(s1L - s2L), abs(s2L - s3L)) / 2.0, 0.0, 1.0);
+    float slL = clamp(0.25 * (mL[a] + mL[a + 1] - mL[a + 2] - mL[a + 3]), -3.0, 3.0) * wL;
+    float pL = 0.5 * (mL[a] + mL[a + 1]) + (0.5 + float(a - d)) * slL;
+
+    float s1R = mRG[a] - mRG[a + 1], s2R = mRG[a + 1] - mRG[a + 2], s3R = mRG[a + 2] - mRG[a + 3];
+    float wR = clamp(1.0 - max(abs(s1R - s2R), abs(s2R - s3R)) / 2.0, 0.0, 1.0);
+    float slR = clamp(0.25 * (mRG[a] + mRG[a + 1] - mRG[a + 2] - mRG[a + 3]), -3.0, 3.0) * wR;
+    float pR = 0.5 * (mRG[a] + mRG[a + 1]) + (0.5 + float(a - d)) * slR;
+
+    float s1B = mBY[a] - mBY[a + 1], s2B = mBY[a + 1] - mBY[a + 2], s3B = mBY[a + 2] - mBY[a + 3];
+    float wB = clamp(1.0 - max(abs(s1B - s2B), abs(s2B - s3B)) / 2.0, 0.0, 1.0);
+    float slB = clamp(0.25 * (mBY[a] + mBY[a + 1] - mBY[a + 2] - mBY[a + 3]), -3.0, 3.0) * wB;
+    float pB = 0.5 * (mBY[a] + mBY[a + 1]) + (0.5 + float(a - d)) * slB;
+
+    st.dl[d] = mL[d] - pL;
+    st.dc[d] = length(vec2(mRG[d] - pR, mBY[d] - pB));
+
+    float vd = 0.0, va = 0.0, cov = 0.0;
+    int dead_cnt = 0;
+    for (int u = u0; u < u1; ++u) {
+      ivec2 pd = edge_coord(e, b, u, d);
+      ivec2 pa = edge_coord(e, b, u, a);
+      float jd = jnd[uint(pd.y) * pc.width + uint(pd.x)];
+      float ja = jnd[uint(pa.y) * pc.width + uint(pa.x)];
+      float dd = jd - mL[d], da = ja - mL[a];
+      vd += dd * dd; va += da * da; cov += dd * da;
+      if ((jd - pc.j_black) < 3.0 && (ja - pc.j_black) > 14.0) ++dead_cnt;
+    }
+    float sd = sqrt(vd * inv_cnt), sa = sqrt(va * inv_cnt);
+    st.ac_ratio[d] = (sd < 0.08) ? 0.0 : ((sa > 0.35) ? min(4.0, sd / sa) : 1.0);
+    st.ac_corr[d] = (sd > 0.25 && sa > 0.25) ? clamp((cov * inv_cnt) / (sd * sa), -1.0, 1.0) : 0.0;
+    st.dead_frac[d] = float(dead_cnt) * inv_cnt;
+    if (abs(st.dl[d]) < 0.75 + st.ctrl_luma && st.dc[d] < 0.75 + st.ctrl_chroma && st.dead_frac[d] < 0.20) a = d;
+  }
+  segs[out_idx] = st;
+}
