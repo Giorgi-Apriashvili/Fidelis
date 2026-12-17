@@ -174,6 +174,20 @@ void main() {
   st.ref_jnd_l = mL[4] - pc.j_black;
   st.ref_nits = ref_nits_sum * inv_cnt;
 
+  float mL_i = (mL[4]+mL[5]+mL[6]+mL[7]+mL[8]+mL[9]+mL[10]+mL[11]+mL[12]) / 9.0;
+  float sL_i = clamp((4.0*(mL[4]-mL[12]) + 3.0*(mL[5]-mL[11]) + 2.0*(mL[6]-mL[10]) + (mL[7]-mL[9])) / 60.0, -3.0, 3.0);
+  float mR_i = (mRG[4]+mRG[5]+mRG[6]+mRG[7]+mRG[8]+mRG[9]+mRG[10]+mRG[11]+mRG[12]) / 9.0;
+  float sR_i = clamp((4.0*(mRG[4]-mRG[12]) + 3.0*(mRG[5]-mRG[11]) + 2.0*(mRG[6]-mRG[10]) + (mRG[7]-mRG[9])) / 60.0, -3.0, 3.0);
+  float mB_i = (mBY[4]+mBY[5]+mBY[6]+mBY[7]+mBY[8]+mBY[9]+mBY[10]+mBY[11]+mBY[12]) / 9.0;
+  float sB_i = clamp((4.0*(mBY[4]-mBY[12]) + 3.0*(mBY[5]-mBY[11]) + 2.0*(mBY[6]-mBY[10]) + (mBY[7]-mBY[9])) / 60.0, -3.0, 3.0);
+  float sqL = 0.0, sqR = 0.0, sqB = 0.0;
+  for (int v = 4; v <= 12; ++v) {
+    float eL = mL[v] - (mL_i + float(8 - v) * sL_i); sqL += eL * eL;
+    float eR = mRG[v] - (mR_i + float(8 - v) * sR_i); sqR += eR * eR;
+    float eB = mBY[v] - (mB_i + float(8 - v) * sB_i); sqB += eB * eB;
+  }
+  float rL_i = sqrt(sqL / 9.0), rR_i = sqrt(sqR / 9.0), rB_i = sqrt(sqB / 9.0);
+
   int a = 4;
   for (int d = 3; d >= 0; --d) {
     float s1L = mL[a] - mL[a + 1], s2L = mL[a + 1] - mL[a + 2], s3L = mL[a + 2] - mL[a + 3];
@@ -191,8 +205,19 @@ void main() {
     float slB = clamp(0.25 * (mBY[a] + mBY[a + 1] - mBY[a + 2] - mBY[a + 3]), -3.0, 3.0) * wB;
     float pB = 0.5 * (mBY[a] + mBY[a + 1]) + (0.5 + float(a - d)) * slB;
 
-    st.dl[d] = mL[d] - pL;
-    st.dc[d] = length(vec2(mRG[d] - pR, mBY[d] - pB));
+    float dl_loc = mL[d] - pL;
+    if (rL_i < 1.25) {
+      float dl_ols = mL[d] - (mL_i + float(8 - d) * sL_i);
+      if (abs(dl_ols) < abs(dl_loc)) dl_loc = dl_ols;
+    }
+    st.dl[d] = dl_loc;
+    float dr_loc = mRG[d] - pR, db_loc = mBY[d] - pB;
+    if (rR_i < 1.25 && rB_i < 1.25) {
+      float dr_ols = mRG[d] - (mR_i + float(8 - d) * sR_i);
+      float db_ols = mBY[d] - (mB_i + float(8 - d) * sB_i);
+      if (length(vec2(dr_ols, db_ols)) < length(vec2(dr_loc, db_loc))) { dr_loc = dr_ols; db_loc = db_ols; }
+    }
+    st.dc[d] = length(vec2(dr_loc, db_loc));
 
     float vd = 0.0, va = 0.0, cov = 0.0;
     int dead_cnt = 0;

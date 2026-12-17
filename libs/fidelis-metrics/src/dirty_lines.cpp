@@ -217,6 +217,25 @@ void compute_dirty_lines_segments_cpu(const color::Image3F& linear_rgb,
       st.ref_jnd_l = mL[4] - j_black;
       st.ref_nits = ref_nits_sum * inv_cnt;
 
+      // Symmetric OLS linear ramp fit over clean interior v = 4..12 (absorbs 8-bit ramp steps).
+      auto fit_ols = [](const float* arr, float& mean_i, float& slope_i, float& rmse) noexcept {
+        mean_i = (arr[4] + arr[5] + arr[6] + arr[7] + arr[8] + arr[9] + arr[10] + arr[11] + arr[12]) / 9.0f;
+        slope_i = std::clamp((4.0f * (arr[4] - arr[12]) + 3.0f * (arr[5] - arr[11]) +
+                              2.0f * (arr[6] - arr[10]) + (arr[7] - arr[9])) / 60.0f, -3.0f, 3.0f);
+        float sq = 0.0f;
+        for (int v = 4; v <= 12; ++v) {
+          const float e = arr[v] - (mean_i + static_cast<float>(8 - v) * slope_i);
+          sq += e * e;
+        }
+        rmse = std::sqrt(sq / 9.0f);
+      };
+      float mL_i = 0.0f, sL_i = 0.0f, rL_i = 0.0f;
+      float mR_i = 0.0f, sR_i = 0.0f, rR_i = 0.0f;
+      float mB_i = 0.0f, sB_i = 0.0f, rB_i = 0.0f;
+      fit_ols(mL, mL_i, sL_i, rL_i);
+      fit_ols(mRG, mR_i, sR_i, rR_i);
+      fit_ols(mBY, mB_i, sB_i, rB_i);
+
       // Inward-to-outward adaptive clean anchor a (starts at v = 4).
       int a = 4;
       for (int d = 3; d >= 0; --d) {
@@ -230,8 +249,19 @@ void compute_dirty_lines_segments_cpu(const color::Image3F& linear_rgb,
           const float base_a = 0.5f * (arr[a] + arr[a + 1]) + 0.5f * slp;
           return base_a + static_cast<float>(a - d) * slp;
         };
-        st.dl[d] = mL[d] - pred(mL);
-        st.dc[d] = std::hypot(mRG[d] - pred(mRG), mBY[d] - pred(mBY));
+        float dl_loc = mL[d] - pred(mL);
+        if (rL_i < 1.25f) {
+          const float dl_ols = mL[d] - (mL_i + static_cast<float>(8 - d) * sL_i);
+          if (std::fabs(dl_ols) < std::fabs(dl_loc)) dl_loc = dl_ols;
+        }
+        st.dl[d] = dl_loc;
+        float dr_loc = mRG[d] - pred(mRG), db_loc = mBY[d] - pred(mBY);
+        if (rR_i < 1.25f && rB_i < 1.25f) {
+          const float dr_ols = mRG[d] - (mR_i + static_cast<float>(8 - d) * sR_i);
+          const float db_ols = mBY[d] - (mB_i + static_cast<float>(8 - d) * sB_i);
+          if (std::hypot(dr_ols, db_ols) < std::hypot(dr_loc, db_loc)) { dr_loc = dr_ols; db_loc = db_ols; }
+        }
+        st.dc[d] = std::hypot(dr_loc, db_loc);
 
         float vd = 0.0f, va = 0.0f, cov = 0.0f;
         int dead_cnt = 0;
