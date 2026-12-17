@@ -99,10 +99,12 @@ void GuiPanels::render_header(const DrawCtx& ctx, D2D1_SIZE_F sz, const GuiState
   ctx.text(D2D1::RectF(24.0f, 0.0f, 175.0f, kHeaderH),
            std::format("Fidelis v{}", FIDELIS_VERSION), ctx.fonts->title.get(), theme::kText);
 
-  ctx.button(D2D1::RectF(186.0f, 7.0f, 356.0f, 37.0f), "Transparency Check",
+  ctx.button(D2D1::RectF(182.0f, 7.0f, 344.0f, 37.0f), "Transparency Check",
              HitId::TabCheck, 0, 0, state.active_tab == ActiveTab::Check);
-  ctx.button(D2D1::RectF(364.0f, 7.0f, 574.0f, 37.0f), "Banding & Deband Builder",
+  ctx.button(D2D1::RectF(350.0f, 7.0f, 544.0f, 37.0f), "Banding & Deband Builder",
              HitId::TabBand, 0, 0, state.active_tab == ActiveTab::Band);
+  ctx.button(D2D1::RectF(550.0f, 7.0f, 668.0f, 37.0f), "Dirty Lines",
+             HitId::TabLines, 0, 0, state.active_tab == ActiveTab::Lines);
 
   const float upd_w = 104.0f;
   const D2D1_RECT_F upd_r = D2D1::RectF(sz.width - upd_w - 12.0f, 8.0f, sz.width - 12.0f, 36.0f);
@@ -111,7 +113,7 @@ void GuiPanels::render_header(const DrawCtx& ctx, D2D1_SIZE_F sz, const GuiState
   const std::string right_info = state.update_status_label.empty()
                                      ? state.detected_gpu_label
                                      : (state.detected_gpu_label + "  |  " + state.update_status_label);
-  ctx.text(D2D1::RectF(586.0f, 0.0f, upd_r.left - 12.0f, kHeaderH), right_info,
+  ctx.text(D2D1::RectF(678.0f, 0.0f, upd_r.left - 12.0f, kHeaderH), right_info,
            ctx.fonts->ui_small.get(), theme::kTextDim, DWRITE_TEXT_ALIGNMENT_TRAILING);
 }
 
@@ -130,23 +132,27 @@ void GuiPanels::render_left_rail(const DrawCtx& ctx, D2D1_RECT_F rail, const Gui
            ctx.fonts->ui_bold.get(), theme::kCyan);
   y += 22.0f;
 
-  const auto& ref_opt = (state.active_tab == ActiveTab::Check) ? state.check_source_path : state.band_ref_path;
-  ctx.text(D2D1::RectF(x0, y, x1, y + 16.0f),
-           state.active_tab == ActiveTab::Check ? "Reference Source (required):" : "Reference Source (optional --ref):",
-           ctx.fonts->ui_small.get(), theme::kTextDim);
-  y += 18.0f;
+  if (state.active_tab != ActiveTab::Lines) {
+    const auto& ref_opt = (state.active_tab == ActiveTab::Check) ? state.check_source_path : state.band_ref_path;
+    ctx.text(D2D1::RectF(x0, y, x1, y + 16.0f),
+             state.active_tab == ActiveTab::Check ? "Reference Source (required):" : "Reference Source (optional --ref):",
+             ctx.fonts->ui_small.get(), theme::kTextDim);
+    y += 18.0f;
 
-  const D2D1_RECT_F ref_box = D2D1::RectF(x0, y, x1 - 74.0f, y + 26.0f);
-  ctx.fill_rrect(ref_box, 4.0f, theme::kCard);
-  ctx.stroke_rrect(ref_box, 4.0f, theme::kBorder);
-  ctx.text(D2D1::RectF(ref_box.left + 8.0f, ref_box.top, ref_box.right - 6.0f, ref_box.bottom),
-           ref_opt ? ref_opt->filename().string() : "(none - blind mode)",
-           ctx.fonts->mono_small.get(), ref_opt ? theme::kText : theme::kTextMuted);
-  ctx.button(D2D1::RectF(ref_box.right + 4.0f, y, x1 - 26.0f, y + 26.0f), "Set", HitId::BtnBrowseRef);
-  ctx.button(D2D1::RectF(x1 - 22.0f, y, x1, y + 26.0f), "x", HitId::BtnClearRef);
-  y += 32.0f;
+    const D2D1_RECT_F ref_box = D2D1::RectF(x0, y, x1 - 74.0f, y + 26.0f);
+    ctx.fill_rrect(ref_box, 4.0f, theme::kCard);
+    ctx.stroke_rrect(ref_box, 4.0f, theme::kBorder);
+    ctx.text(D2D1::RectF(ref_box.left + 8.0f, ref_box.top, ref_box.right - 6.0f, ref_box.bottom),
+             ref_opt ? ref_opt->filename().string() : "(none - blind mode)",
+             ctx.fonts->mono_small.get(), ref_opt ? theme::kText : theme::kTextMuted);
+    ctx.button(D2D1::RectF(ref_box.right + 4.0f, y, x1 - 26.0f, y + 26.0f), "Set", HitId::BtnBrowseRef);
+    ctx.button(D2D1::RectF(x1 - 22.0f, y, x1, y + 26.0f), "x", HitId::BtnClearRef);
+    y += 32.0f;
+  }
 
-  const auto& files = (state.active_tab == ActiveTab::Check) ? state.check_encode_paths : state.band_input_paths;
+  const auto& files = (state.active_tab == ActiveTab::Check) ? state.check_encode_paths
+                    : (state.active_tab == ActiveTab::Band)  ? state.band_input_paths
+                                                             : state.lines_input_paths;
   const float list_h = 92.0f;
   const D2D1_RECT_F list_r = D2D1::RectF(x0, y, x1, y + list_h);
   ctx.fill_rrect(list_r, 4.0f, theme::kViewportBg);
@@ -187,16 +193,20 @@ void GuiPanels::render_left_rail(const DrawCtx& ctx, D2D1_RECT_F rail, const Gui
   row_kv_btn("Decoder:", decoder_label(state.decoder), HitId::BtnDecoder);
   row_kv_btn("Frame Stride:", std::format("Every {} frame(s)", state.frame_stride), HitId::BtnStride);
 
-  if (state.active_tab == ActiveTab::Band) {
+  if (state.active_tab == ActiveTab::Band || state.active_tab == ActiveTab::Lines) {
+    const double thr_val = (state.active_tab == ActiveTab::Lines) ? state.lines_threshold_jnd : state.band_threshold_jnd;
     ctx.text(D2D1::RectF(x0, y, x0 + 110.0f, y + 24.0f), "Threshold (JND):", ctx.fonts->ui_small.get(), theme::kTextDim);
     ctx.button(D2D1::RectF(x0 + 114.0f, y, x0 + 144.0f, y + 24.0f), "-", HitId::BtnThresholdMinus);
     const D2D1_RECT_F tv = D2D1::RectF(x0 + 148.0f, y, x1 - 34.0f, y + 24.0f);
     ctx.fill_rrect(tv, 4.0f, theme::kViewportBg);
     ctx.stroke_rrect(tv, 4.0f, theme::kBorder);
-    ctx.text(tv, std::format("{:.2f} JND", state.band_threshold_jnd), ctx.fonts->mono.get(), theme::kText,
+    ctx.text(tv, std::format("{:.2f} JND", thr_val), ctx.fonts->mono.get(), theme::kText,
              DWRITE_TEXT_ALIGNMENT_CENTER);
     ctx.button(D2D1::RectF(x1 - 30.0f, y, x1, y + 24.0f), "+", HitId::BtnThresholdPlus);
     y += 28.0f;
+  }
+  if (state.active_tab == ActiveTab::Lines) {
+    row_kv_btn("Active Borders:", state.lines_auto_crop ? "Auto-detect bars" : "Outer frame", HitId::BtnAutoCrop);
   }
 
   // Manual Crop inline input
@@ -248,6 +258,50 @@ void GuiPanels::render_left_rail(const DrawCtx& ctx, D2D1_RECT_F rail, const Gui
     ctx.text(D2D1::RectF(x0, y, x1, y + 15.0f),
              "0 = skip (Default 0) | 1,2,3... = ConditionalSelect slot",
              ctx.fonts->ui_small.get(), theme::kTextMuted);
+  } else if (state.active_tab == ActiveTab::Lines) {
+    ctx.text(D2D1::RectF(x0, y, x1, y + 18.0f), "AVISYNTH+ EDGE FIXER & SLOTS", ctx.fonts->ui_bold.get(), theme::kAmber);
+    y += 22.0f;
+    row_kv_btn("Repair Preset:", grading::edge_repair_preset_name(state.lines_cr_config.preset), HitId::BtnRepairPreset);
+
+    ctx.text(D2D1::RectF(x0, y, x0 + 36.0f, y + 24.0f), "Var:", ctx.fonts->ui_small.get(), theme::kTextDim);
+    const D2D1_RECT_F vb = D2D1::RectF(x0 + 36.0f, y, x0 + 124.0f, y + 24.0f);
+    const bool var_ed = (state.active_edit == EditField::CrVarName);
+    ctx.fill_rrect(vb, 4.0f, theme::kViewportBg);
+    ctx.stroke_rrect(vb, 4.0f, var_ed ? theme::kCyan : theme::kBorder, var_ed ? 1.5f : 1.0f);
+    ctx.text(D2D1::RectF(vb.left + 6.0f, vb.top, vb.right - 4.0f, vb.bottom),
+             state.lines_cr_config.variable_name + (var_ed ? "|" : ""), ctx.fonts->mono_small.get(), theme::kText);
+    ctx.register_hit(HitId::EditCrVar, vb);
+
+    ctx.button(D2D1::RectF(x0 + 130.0f, y, x1, y + 24.0f),
+               state.lines_cr_config.use_int_mode ? "Type int (Select)" : "Type Bool (Filter)",
+               HitId::BtnCrMode, 0, 0, state.lines_cr_config.use_int_mode, theme::kAmber);
+    y += 30.0f;
+
+    if (state.lines_result.has_value() && !state.lines_result->reports.empty()) {
+      const size_t ri = static_cast<size_t>(std::clamp(state.selected_report_idx, 0, static_cast<int>(state.lines_result->reports.size()) - 1));
+      const auto& rep = state.lines_result->reports[ri];
+      if (rep.repair_slots.empty()) {
+        ctx.text(D2D1::RectF(x0, y, x1, y + 20.0f), "All borders clean (0 repair slots needed).",
+                 ctx.fonts->ui_small.get(), theme::kEmerald);
+      } else {
+        const size_t max_s = std::min<size_t>(4, rep.repair_slots.size());
+        for (size_t s = 0; s < max_s; ++s) {
+          const auto& sp = rep.repair_slots[s];
+          const D2D1_RECT_F sr = D2D1::RectF(x0, y, x1, y + 20.0f);
+          ctx.fill_rrect(sr, 3.0f, theme::kViewportBg);
+          ctx.stroke_rrect(sr, 3.0f, theme::kBorder);
+          ctx.text(D2D1::RectF(sr.left + 5.0f, sr.top, sr.right - 5.0f, sr.bottom),
+                   std::format("Slot {}: L{} T{} R{} B{} ({}f) {}",
+                               sp.slot_id, sp.depth[0], sp.depth[1], sp.depth[2], sp.depth[3],
+                               sp.frame_count, sp.format_avs_filter_expr(state.lines_cr_config.preset)),
+                   ctx.fonts->mono_small.get(), theme::kAmber);
+          y += 22.0f;
+        }
+      }
+    } else {
+      ctx.text(D2D1::RectF(x0, y, x1, y + 18.0f), "Press '5' for magnified 4-Edge Strips view.",
+               ctx.fonts->ui_small.get(), theme::kTextMuted);
+    }
   }
 
   // --- 4. Run / Cancel Action Footer (pinned to rail bottom) ---
@@ -259,7 +313,9 @@ void GuiPanels::render_left_rail(const DrawCtx& ctx, D2D1_RECT_F rail, const Gui
   ctx.stroke_rrect(run_r, 5.0f, state.is_running ? theme::kRose : theme::kCyan, 1.4f);
   const std::string run_lbl = state.is_running
                                   ? "CANCEL SCAN"
-                                  : (state.active_tab == ActiveTab::Check ? "RUN TRANSPARENCY CHECK" : "RUN BANDING CHECK");
+                                  : (state.active_tab == ActiveTab::Check ? "RUN TRANSPARENCY CHECK"
+                                   : state.active_tab == ActiveTab::Band  ? "RUN BANDING CHECK"
+                                                                          : "RUN DIRTY-LINES CHECK");
   ctx.text(run_r, run_lbl, ctx.fonts->ui_bold.get(), theme::kText, DWRITE_TEXT_ALIGNMENT_CENTER);
   ctx.register_hit(HitId::BtnRunOrCancel, run_r);
 

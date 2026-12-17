@@ -108,10 +108,25 @@ FIDELIS_TEST(headless_direct2d_wic_render_and_hit_dispatch) {
     REQUIRE(app.state().active_tab == ActiveTab::Check);
     draw_once();
 
-    // Keyboard shortcuts
+    // Keyboard shortcuts including '5' -> Edge Strips view + Dirty Lines tab hit dispatch
     REQUIRE(app.handle_key_down('3', false, false));
     REQUIRE(app.state().view_mode == InspectorViewMode::HistogramLuma);
+    REQUIRE(app.handle_key_down('5', false, false));
+    REQUIRE(app.state().view_mode == InspectorViewMode::EdgeStrips);
     REQUIRE(app.handle_key_down(VK_RIGHT, false, false));
+
+    auto h_lines = app.panels().hit_test(600.0f, 20.0f);
+    REQUIRE(h_lines.has_value() && h_lines->id == HitId::TabLines);
+    REQUIRE(app.dispatch_hit(*h_lines, false));
+    REQUIRE(app.state().active_tab == ActiveTab::Lines);
+    app.state().add_dropped_files({y4m});
+    REQUIRE(app.state().start_run());
+    app.state().wait_for_worker();
+    REQUIRE(app.state().lines_result.has_value());
+    draw_once();
+    int ix = -1, iy = -1;
+    REQUIRE(app.panels().dip_to_image_pixel(640.0f, 150.0f, app.state(), ix, iy));
+    REQUIRE(ix >= 0 && iy >= 0);
 
     // Verify offscreen WIC bitmap contains actual non-uniform rendered pixels
     {

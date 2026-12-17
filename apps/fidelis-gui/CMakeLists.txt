@@ -5,6 +5,7 @@ if(WIN32)
     src/gui_inspector_state.cpp
     src/d2d_left_rail.cpp
     src/d2d_workspace.cpp
+    src/d2d_edge_strips.cpp
     src/gui_app.cpp
     src/gui_win32_shell.cpp)
   target_include_directories(fidelis-gui-core PUBLIC src)

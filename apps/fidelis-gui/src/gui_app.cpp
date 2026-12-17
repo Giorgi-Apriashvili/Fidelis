@@ -144,6 +144,11 @@ bool GuiApp::dispatch_hit(const HitRegion& hr, bool allow_dialogs) {
       state_.selected_report_idx = 0; state_.selected_range_idx = -1;
       state_.refresh_inspector_sources(true);
       return true;
+    case HitId::TabLines:
+      state_.active_tab = ActiveTab::Lines;
+      state_.selected_report_idx = 0; state_.selected_range_idx = -1;
+      state_.refresh_inspector_sources(true);
+      return true;
     case HitId::BtnCheckUpdate:
       if (allow_dialogs) state_.start_update_check();
       return true;
@@ -177,6 +182,8 @@ bool GuiApp::dispatch_hit(const HitRegion& hr, bool allow_dialogs) {
     case HitId::BtnStride: state_.cycle_stride(); return true;
     case HitId::BtnThresholdMinus: state_.adjust_threshold(-0.10); return true;
     case HitId::BtnThresholdPlus: state_.adjust_threshold(+0.10); return true;
+    case HitId::BtnAutoCrop: state_.toggle_lines_autocrop(); return true;
+    case HitId::BtnRepairPreset: state_.cycle_repair_preset(); return true;
     case HitId::EditCrop: state_.active_edit = EditField::CropText; return true;
     case HitId::EditCrVar: state_.active_edit = EditField::CrVarName; return true;
     case HitId::BtnCrMode: state_.toggle_cr_mode(); return true;
@@ -282,7 +289,9 @@ bool GuiApp::handle_key_down(WPARAM vk, bool shift, bool ctrl) {
   if (state_.active_edit != EditField::None) {
     if (vk == VK_RETURN) { state_.active_edit = EditField::None; return true; }
     if (vk == VK_BACK) {
-      std::string& dst = (state_.active_edit == EditField::CrVarName) ? state_.cr_config.variable_name : state_.manual_crop_text;
+      std::string& dst = (state_.active_edit == EditField::CrVarName)
+                             ? (state_.active_tab == ActiveTab::Lines ? state_.lines_cr_config.variable_name : state_.cr_config.variable_name)
+                             : state_.manual_crop_text;
       if (!dst.empty()) dst.pop_back();
       return true;
     }
@@ -295,6 +304,7 @@ bool GuiApp::handle_key_down(WPARAM vk, bool shift, bool ctrl) {
     case '2': state_.view_mode = InspectorViewMode::AbCompare; state_.frame_dirty = true; return true;
     case '3': state_.view_mode = InspectorViewMode::HistogramLuma; state_.frame_dirty = true; return true;
     case '4': state_.view_mode = InspectorViewMode::PerceptualHeatmap; state_.frame_dirty = true; return true;
+    case '5': state_.view_mode = InspectorViewMode::EdgeStrips; state_.frame_dirty = true; return true;
     case VK_SPACE: state_.ab_show_source = !state_.ab_show_source; state_.frame_dirty = true; return true;
     case 'W': state_.ab_split_wipe = !state_.ab_split_wipe; state_.frame_dirty = true; return true;
     case '0': case 'F': state_.zoom = 0.0f; state_.pan_x = state_.pan_y = 0.0f; return true;
@@ -308,7 +318,9 @@ bool GuiApp::handle_key_down(WPARAM vk, bool shift, bool ctrl) {
 
 bool GuiApp::handle_char(wchar_t ch) {
   if (state_.active_edit == EditField::None || ch < 32 || ch > 126) return false;
-  std::string& dst = (state_.active_edit == EditField::CrVarName) ? state_.cr_config.variable_name : state_.manual_crop_text;
+  std::string& dst = (state_.active_edit == EditField::CrVarName)
+                         ? (state_.active_tab == ActiveTab::Lines ? state_.lines_cr_config.variable_name : state_.cr_config.variable_name)
+                         : state_.manual_crop_text;
   if (dst.size() < 32) dst.push_back(static_cast<char>(ch));
   return true;
 }
