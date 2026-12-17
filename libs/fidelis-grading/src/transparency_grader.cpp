@@ -354,11 +354,14 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
   session.threads_used = pool.num_threads();
 
   std::unique_ptr<compute::VulkanFullPipeline> vk_full;
-  if (opts.backend != ComputeBackendPref::Cpu) vk_full = compute::VulkanFullPipeline::try_create();
+  const bool allow_sw_vk = (opts.backend == ComputeBackendPref::Vulkan);
+  if (opts.backend != ComputeBackendPref::Cpu) vk_full = compute::VulkanFullPipeline::try_create(allow_sw_vk);
   if (vk_full && vk_full->is_available()) {
     session.compute_backend = std::format("Vulkan ({}) + AVX2 ({}T)", vk_full->device_name(), pool.num_threads());
   } else if (opts.backend == ComputeBackendPref::Vulkan) {
-    return std::unexpected("Vulkan backend requested explicitly, but no Vulkan compute GPU was found");
+    return std::unexpected(
+        "Vulkan 1.3 compute backend requested explicitly, but no compatible Vulkan 1.3 GPU was found "
+        "(update GPU drivers or use --backend cpu)");
   } else {
     session.compute_backend = std::format("CPU AVX2 ({}T)", pool.num_threads());
   }
@@ -397,10 +400,35 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
   const int n_enc = static_cast<int>(runtimes.size());
   const int gpu_w = crop_caches[0].rect.width;
   const int gpu_h = crop_caches[0].rect.height;
-  const bool use_gpu_full = (vk_full != nullptr && vk_full->is_available() && crop_caches.size() == 1);
-  const int batch_size = use_gpu_full
-                             ? std::min(total_steps, vk_full->max_batch_frames(gpu_w, gpu_h))
-                             : std::min(total_steps, (encodes.size() == 1 && pool.num_threads() >= 16) ? 16 : 12);
+  bool use_gpu_full = (vk_full != nullptr && vk_full->is_available() && crop_caches.size() == 1);
+  int batch_size = 12;
+  if (use_gpu_full) {
+    const int desired = std::min(total_steps, vk_full->max_batch_frames(gpu_w, gpu_h));
+    size_t worst_bps = static_cast<size_t>(source.metadata().bytes_per_sample());
+    for (const auto& rt : runtimes) {
+      worst_bps = std::max(worst_bps, static_cast<size_t>(rt.source->metadata().bytes_per_sample()));
+    }
+    const size_t est_raw = static_cast<size_t>(gpu_w) * static_cast<size_t>(gpu_h) * 3 * worst_bps + 64;
+    const int reserved = vk_full->reserve_for_stream(gpu_w, gpu_h, desired, n_enc, est_raw);
+    if (reserved > 0) {
+      batch_size = reserved;
+      if (reserved < desired) {
+        runtimes[0].align.warnings.push_back(std::format(
+            "GPU VRAM constrained on {}: stepped batch size from {} -> {} frames",
+            vk_full->device_name(), desired, reserved));
+      }
+    } else if (opts.backend == ComputeBackendPref::Vulkan) {
+      return std::unexpected(vk_full->last_error_message());
+    } else {
+      runtimes[0].align.warnings.push_back(std::format(
+          "{}; falling back to CPU AVX2 ({}T)", vk_full->last_error_message(), pool.num_threads()));
+      use_gpu_full = false;
+      session.compute_backend = std::format("CPU AVX2 ({}T)", pool.num_threads());
+    }
+  }
+  if (!use_gpu_full) {
+    batch_size = std::min(total_steps, (encodes.size() == 1 && pool.num_threads() >= 16) ? 16 : 12);
+  }
 
   std::vector<core::VideoMetadata> enc_metas;
   enc_metas.reserve(runtimes.size());
@@ -510,7 +538,7 @@ std::expected<GradeSessionResult, std::string> grade_encodes(
       if (!vk_full->evaluate_batch(count, total_prev, stride, crop_caches[0].rect, raw.src_frames,
                                    source.metadata(), raw.enc_frames, enc_metas, cvvdp_cfg, pool,
                                    gpu_regimes, gpu_results)) {
-        return std::unexpected("Vulkan full GPU pipeline batch evaluation failed");
+        return std::unexpected(vk_full->last_error_message());
       }
       for (int b = 0; b < count; ++b) {
         ++regime_votes[static_cast<size_t>(gpu_regimes[static_cast<size_t>(b)])];

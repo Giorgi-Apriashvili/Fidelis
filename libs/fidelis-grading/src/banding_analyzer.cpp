@@ -239,11 +239,14 @@ std::expected<BandingSessionResult, std::string> analyze_banding(
   session.range_threshold_jnd = opts.range_threshold_jnd;
 
   std::unique_ptr<compute::VulkanBandingPipeline> vk_band;
-  if (opts.backend != ComputeBackendPref::Cpu) vk_band = compute::VulkanBandingPipeline::try_create();
+  const bool allow_sw_vk = (opts.backend == ComputeBackendPref::Vulkan);
+  if (opts.backend != ComputeBackendPref::Cpu) vk_band = compute::VulkanBandingPipeline::try_create(allow_sw_vk);
   if (vk_band && vk_band->is_available()) {
     session.compute_backend = std::format("Vulkan ({}) + AVX2 ({}T)", vk_band->device_name(), pool.num_threads());
   } else if (opts.backend == ComputeBackendPref::Vulkan) {
-    return std::unexpected("Vulkan backend requested explicitly, but no Vulkan compute GPU was found");
+    return std::unexpected(
+        "Vulkan 1.3 compute backend requested explicitly, but no compatible Vulkan 1.3 GPU was found "
+        "(update GPU drivers or use --backend cpu)");
   } else {
     session.compute_backend = std::format("CPU AVX2 ({}T)", pool.num_threads());
   }
@@ -276,10 +279,32 @@ std::expected<BandingSessionResult, std::string> analyze_banding(
     const int total_steps = (end_f > start_f) ? ((end_f - start_f + stride - 1) / stride) : 0;
     if (total_steps <= 0) return std::unexpected("No frames selected in requested range");
 
-    const bool use_gpu = (vk_band != nullptr && vk_band->is_available() && single_crop);
-    const int bsize = use_gpu
-                          ? std::min(total_steps, vk_band->max_batch_frames(first_crop.width, first_crop.height))
-                          : std::min(total_steps, 8);
+    bool use_gpu = (vk_band != nullptr && vk_band->is_available() && single_crop);
+    int bsize = std::min(total_steps, 8);
+    if (use_gpu) {
+      const int desired = std::min(total_steps, vk_band->max_batch_frames(first_crop.width, first_crop.height));
+      size_t worst_bps = static_cast<size_t>(ref_source->metadata().bytes_per_sample());
+      for (const auto& ri : ins) {
+        worst_bps = std::max(worst_bps, static_cast<size_t>(ri.source->metadata().bytes_per_sample()));
+      }
+      const size_t est_raw = static_cast<size_t>(first_crop.width) * static_cast<size_t>(first_crop.height) * 3 * worst_bps + 64;
+      const int reserved = vk_band->reserve_for_stream(first_crop.width, first_crop.height, desired, est_raw);
+      if (reserved > 0) {
+        bsize = reserved;
+        if (reserved < desired) {
+          ins[0].align.warnings.push_back(std::format(
+              "GPU VRAM constrained on {}: stepped batch size from {} -> {} frames",
+              vk_band->device_name(), desired, reserved));
+        }
+      } else if (opts.backend == ComputeBackendPref::Vulkan) {
+        return std::unexpected(vk_band->last_error_message());
+      } else {
+        ins[0].align.warnings.push_back(std::format(
+            "{}; falling back to CPU AVX2 ({}T)", vk_band->last_error_message(), pool.num_threads()));
+        use_gpu = false;
+        session.compute_backend = std::format("CPU AVX2 ({}T)", pool.num_threads());
+      }
+    }
     if (use_gpu) vk_band->reset_temporal_state();
 
     std::vector<core::VideoMetadata> in_metas;
@@ -329,7 +354,7 @@ std::expected<BandingSessionResult, std::string> analyze_banding(
       if (use_gpu) {
         if (!vk_band->evaluate_batch(cnt, stride, first_crop, &raw.ref_frames, &ref_source->metadata(),
                                      raw.in_frames, in_metas, cfg, pool, gpu_out)) {
-          return std::unexpected("Vulkan banding pipeline batch evaluation failed");
+          return std::unexpected(vk_band->last_error_message());
         }
         for (size_t e = 0; e < ins.size(); ++e) {
           for (int b = 0; b < cnt; ++b) {
@@ -422,10 +447,30 @@ std::expected<BandingSessionResult, std::string> analyze_banding(
 
       core::CropRect active_crop{0, 0, meta.width, meta.height};
       if (opts.manual_crop.has_value()) active_crop = *opts.manual_crop;
-      const bool use_gpu = (vk_band != nullptr && vk_band->is_available());
-      const int bsize = use_gpu
-                            ? std::min(total_steps, vk_band->max_batch_frames(active_crop.width, active_crop.height))
-                            : std::min(total_steps, 8);
+      std::vector<std::string> blind_warnings;
+      bool use_gpu = (vk_band != nullptr && vk_band->is_available());
+      int bsize = std::min(total_steps, 8);
+      if (use_gpu) {
+        const int desired = std::min(total_steps, vk_band->max_batch_frames(active_crop.width, active_crop.height));
+        const size_t est_raw = static_cast<size_t>(active_crop.width) * static_cast<size_t>(active_crop.height) *
+                               3 * static_cast<size_t>(meta.bytes_per_sample()) + 64;
+        const int reserved = vk_band->reserve_for_stream(active_crop.width, active_crop.height, desired, est_raw);
+        if (reserved > 0) {
+          bsize = reserved;
+          if (reserved < desired) {
+            blind_warnings.push_back(std::format(
+                "GPU VRAM constrained on {}: stepped batch size from {} -> {} frames",
+                vk_band->device_name(), desired, reserved));
+          }
+        } else if (opts.backend == ComputeBackendPref::Vulkan) {
+          return std::unexpected(vk_band->last_error_message());
+        } else {
+          blind_warnings.push_back(std::format(
+              "{}; falling back to CPU AVX2 ({}T)", vk_band->last_error_message(), pool.num_threads()));
+          use_gpu = false;
+          session.compute_backend = std::format("CPU AVX2 ({}T)", pool.num_threads());
+        }
+      }
       if (use_gpu) vk_band->reset_temporal_state();
 
       BandDecodeBatch bufs[2];
@@ -481,7 +526,7 @@ std::expected<BandingSessionResult, std::string> analyze_banding(
         if (use_gpu) {
           if (!vk_band->evaluate_batch(cnt, stride, active_crop, nullptr, nullptr,
                                        raw.in_frames, imetas, cfg, pool, gpu_out)) {
-            return std::unexpected("Vulkan banding pipeline batch evaluation failed");
+            return std::unexpected(vk_band->last_error_message());
           }
           for (int b = 0; b < cnt; ++b) {
             frame_indices.push_back(raw.indices[static_cast<size_t>(b)]);
@@ -520,7 +565,7 @@ std::expected<BandingSessionResult, std::string> analyze_banding(
 
       session.total_frames_evaluated = std::max(session.total_frames_evaluated, done_in);
       session.reports.push_back(finalize_input_report(
-          name, meta, ptr->backend_description(), {}, frame_indices, frames,
+          name, meta, ptr->backend_description(), std::move(blind_warnings), frame_indices, frames,
           opts.range_threshold_jnd, stride, false, opts.keep_frame_trace));
     }
   }

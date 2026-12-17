@@ -470,3 +470,57 @@ FIDELIS_TEST(vulkan_banding_pipeline_cpu_parity) {
     done += cnt;
   }
 }
+
+FIDELIS_TEST(vulkan_software_adapter_filter_and_adaptive_vram_stepdown) {
+  // Verify software/emulated Vulkan adapter detection across all host environments
+  REQUIRE(is_software_vulkan_adapter_name("llvmpipe (LLVM 17.0.6, 256 bits)"));
+  REQUIRE(is_software_vulkan_adapter_name("Mesa Lavapipe CPU"));
+  REQUIRE(is_software_vulkan_adapter_name("SwiftShader Device (Subzero)"));
+  REQUIRE(is_software_vulkan_adapter_name("Microsoft Basic Render Driver"));
+  REQUIRE(is_software_vulkan_adapter_name("Direct3D12 (WARP)"));
+  REQUIRE(!is_software_vulkan_adapter_name("NVIDIA GeForce RTX 4090"));
+  REQUIRE(!is_software_vulkan_adapter_name("AMD Radeon RX 7900 XTX"));
+  REQUIRE(!is_software_vulkan_adapter_name("Intel(R) Arc(TM) A770 Graphics"));
+
+  auto full = VulkanFullPipeline::try_create(false);
+  auto bp = VulkanBandingPipeline::try_create(false);
+  if (!full || !full->is_available() || !bp || !bp->is_available()) {
+    std::cout << "  [SKIP] No hardware Vulkan 1.3 GPU available on this host\n";
+    return;
+  }
+
+  // 1. Verify full batch succeeds at default unlimited VRAM budget
+  const int w = 320, h = 192;
+  const size_t raw_bytes = static_cast<size_t>(w) * h * 3 + 64;
+  REQUIRE(full->reserve_for_stream(w, h, 8, 1, raw_bytes) == 8);
+  REQUIRE(full->last_error_status() == GpuEvalStatus::Ok);
+  REQUIRE(bp->reserve_for_stream(w, h, 8, raw_bytes) == 8);
+  REQUIRE(bp->last_error_status() == GpuEvalStatus::Ok);
+
+  // 2. Constrain VRAM budget so batch=8 fails and adaptive step-down lands in [1..4]
+  // At 320x192, img_stride ~ 737 KB; full batch=8 needs ~55 MB, batch=2 needs ~22 MB
+  full->set_vram_budget_override_for_test(30ULL << 20);
+  const int stepped_full = full->reserve_for_stream(w, h, 8, 1, raw_bytes);
+  REQUIRE(stepped_full >= 1 && stepped_full < 8);
+  REQUIRE(full->last_error_status() == GpuEvalStatus::Ok);
+
+  bp->set_vram_budget_override_for_test(8ULL << 20);
+  const int stepped_band = bp->reserve_for_stream(w, h, 8, raw_bytes);
+  REQUIRE(stepped_band >= 1 && stepped_band < 8);
+  REQUIRE(bp->last_error_status() == GpuEvalStatus::Ok);
+
+  // 3. Impossible VRAM cap (1 KB) must cleanly fail with OutOfVram diagnostic
+  full->set_vram_budget_override_for_test(1024);
+  REQUIRE(full->reserve_for_stream(w, h, 8, 1, raw_bytes) == 0);
+  REQUIRE(full->last_error_status() == GpuEvalStatus::OutOfVram);
+  REQUIRE(full->last_error_message().find("Insufficient GPU VRAM") != std::string::npos);
+
+  bp->set_vram_budget_override_for_test(1024);
+  REQUIRE(bp->reserve_for_stream(w, h, 8, raw_bytes) == 0);
+  REQUIRE(bp->last_error_status() == GpuEvalStatus::OutOfVram);
+  REQUIRE(bp->last_error_message().find("Insufficient GPU VRAM") != std::string::npos);
+
+  // 4. Restoring unlimited budget re-enables full batch=8 cleanly
+  full->set_vram_budget_override_for_test(0);
+  REQUIRE(full->reserve_for_stream(w, h, 8, 1, raw_bytes) == 8);
+}
