@@ -40,11 +40,11 @@ Grades one or more candidate encodes against a single reference source in one pa
 Detects luma, 4:2:0 chroma, and flickering temporal banding in one or more videos/scripts (blind mode) or isolates encoder-introduced banding against a reference source (`--ref`). Alias: `fidelis banding`.
 
 ```powershell
-# Blind source/script audit with frame-range export for AviSynth ReplaceFramesSimple
-fidelis band Source.avs --ranges ranges.txt --log --json band.json
+# Blind source/script audit with AviSynth ReplaceFramesSimple and ConditionalReader exports
+fidelis band Source.avs --ranges ranges.txt --conditionalreader --log --json band.json
 
 # Compare deband filters without a reference
-fidelis band Source.avs Debanded.avs --ranges ranges_dir/
+fidelis band Source.avs Debanded.avs --ranges ranges_dir/ --conditionalreader cr_dir/
 
 # Isolate encoder-introduced banding against a source and export per-frame CSV trace
 fidelis band enc1.mkv enc2.mkv --ref Source.avs --threshold 1.0 --ranges intro_ranges/ --trace trace.csv
@@ -57,6 +57,7 @@ In addition to all common options (`--json`, `--log` defaulting to `<anchor>_fid
 | `--ref <source>` | off | Run reference-differential mode against `<source>` (with pre-flight auto-crop and frame-sync checks) to separate encoder-introduced banding from inherited source banding. |
 | `--threshold <jnd>` | `1.00` | Entry severity threshold (in JND units) for contiguous banded frame-range detection. |
 | `--ranges <file\|dir>` | off | Write detected `[start_frame end_frame]` ranges with severity/timestamp/diagnosis comments (directly compatible with AviSynth `ReplaceFramesSimple`). When `<dir>` is a directory (or multiple inputs with a directory path), writes `<stem>_fidelis_ranges.txt` per input. |
+| `--conditionalreader [file\|dir]` | off | Write built-in AviSynth+ `ConditionalReader` boolean file(s) (`Type Bool` / `Default False` / `R <start> <end> True` or `<frame> True`) for `ConditionalFilter` selective debanding. Omitting the path writes `<stem>_fidelis_conditionalreader.txt` in each input's directory; passing a directory writes one file per input inside `<dir>`. Alias: `--conditional-reader`. |
 | `--trace <file.csv>` | off | Write per-frame banding timeline CSV (and include `frame_trace[]` in `--json` when both flags are used). |
 
 ---

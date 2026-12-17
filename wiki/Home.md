@@ -11,9 +11,9 @@ Each tool in the Fidelis suite has its own reference pages documenting output co
 - **[Fidelis Check — Metrics, Terms & Scaling](Fidelis-Check-Metrics-and-Scaling)**  
   Definitions, native scales, calibration curves, Content Profile (`GrainRegime`) weights, temporal window pooling, JSON schema fields, and `Worst Scene Windows` diagnostic thresholds for `Score`, `Verdict Tier`, `CVVDP`, `SSIMU2(M/P5)`, `Grain`, `Shad%`, `Peak`, and `Band`.
 - **[Fidelis Band — Detection, Metrics & Scaling](Fidelis-Band-Detection-and-Scaling)**  
-  Blind and reference-differential banding analysis (`fidelis band`), ITU-R BT.1886 Barten CSF 3-ribbon (`20x4 px`) edge-blocked bald-terrace staircase model, raw pixel dither/grain separation, temporal contour flicker, contiguous `[range][severity]` segmentation, AviSynth `ReplaceFramesSimple` `--ranges` export, and `--trace` CSV / `--json` schemas.
+  Blind and reference-differential banding analysis (`fidelis band`), ITU-R BT.1886 Barten CSF 3-ribbon (`20x4 px`) edge-blocked bald-terrace staircase model, raw pixel dither/grain separation, temporal contour flicker, contiguous `[range][severity]` segmentation, AviSynth `ReplaceFramesSimple` (`--ranges`) and `ConditionalReader` (`--conditionalreader`) exports, and `--trace` CSV / `--json` schemas.
 - **[CLI Reference & Workflows](CLI-Reference-and-Workflows)**  
-  Commands (`fidelis check`, `fidelis band`, `fidelis info`, `fidelis update`), options (`--json`, `--log`, `--ref`, `--threshold`, `--ranges`, `--trace`, `--backend`, `--decoder`, `--crop`, `--nits`, sampling), pre-flight auto-crop and frame-sync checks, and exit codes.
+  Commands (`fidelis check`, `fidelis band`, `fidelis info`, `fidelis update`), options (`--json`, `--log`, `--ref`, `--threshold`, `--ranges`, `--conditionalreader`, `--trace`, `--backend`, `--decoder`, `--crop`, `--nits`, sampling), pre-flight auto-crop and frame-sync checks, and exit codes.
 
 ## Reading a `fidelis check` Summary Line
 

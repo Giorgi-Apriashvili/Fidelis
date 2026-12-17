@@ -50,6 +50,7 @@ void print_help() {
       "  --ref <source>              Compare against reference to isolate encoder-introduced banding\n"
       "  --threshold <jnd>           Frame-range detection threshold in JND (default: 1.00)\n"
       "  --ranges <file|dir>         Export [start end] + severity table (AviSynth ReplaceFramesSimple compatible)\n"
+      "  --conditionalreader [path]  Export AviSynth+ ConditionalReader bool file(s) (Type Bool / R start end True)\n"
       "  --trace <file.csv>          Export per-frame banding timeline trace CSV\n";
 }
 
@@ -259,6 +260,17 @@ int run_band(cli::ParsedArgs& args) {
     }
     for (const auto& p : *written) {
       std::cout << "\nBanded frame ranges written to: " << p.string() << "\n";
+    }
+  }
+
+  if (args.write_conditional_reader) {
+    auto written = cli::write_banding_conditional_reader(args.conditional_reader_out, args.encodes, *res);
+    if (!written.has_value()) {
+      std::cerr << "[ERROR] " << written.error() << "\n";
+      return 1;
+    }
+    for (const auto& p : *written) {
+      std::cout << "\nConditionalReader file written to: " << p.string() << "\n";
     }
   }
 

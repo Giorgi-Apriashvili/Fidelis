@@ -23,7 +23,7 @@ Full definitions and scaling for every metric column (`Score`, `CVVDP`, `SSIMU2(
   2. **6-Scale XYB `Ssimulacra2Analyzer`**: Linear-RGB downsampled 6-scale opsin XYB structural similarity with asymmetric ringing/blockiness vs. smoothing/detail-loss error maps (`L1` + `L4` norms).
   3. **Blu-ray 35mm `GrainTextureAnalyzer`**: Built for **grainy old 35mm Blu-ray film transfers** and **clean modern digital movies**. Evaluates 3-band Difference-of-Gaussians granularity retention, dark-shadow (`< 8%` linear luma) grain retention, `P5` worst-tile **bald-patch / SAO smearing** detection, consecutive-frame **sticky/frozen wallpaper grain** detection, and **anti-oversharpening** cheat penalties.
   4. **`ButteraugliAnalyzer` Localized Peak Guardrail**: Detects localized `16×16` worst-case defects (ruined credits/subtitles, localized macroblocking) hidden by full-frame averages.
-  5. **Spatio-Chromatic & Temporal `BandingAnalyzer` (`fidelis band` + `fidelis check`)**: ITU-R BT.1886 Annex 1 physical-nit Barten CSF JND modeling across achromatic luma and mesopic `RG`/`BY` chroma channels, raw unblurred `4x4` cell bald-plateau topology (separating grain/dither directly at the pixel level), 4-direction 3-ribbon (`20x4 px`) edge-blocked staircase marching up to `192 px`, and shot-cut-aware GOP contour flicker detection. Runs standalone (blind 1-to-N or `--ref` differential) with `[start end]` frame-range exports compatible with AviSynth `ReplaceFramesSimple`, and flags encoder-introduced banding inside `fidelis check`.
+  5. **Spatio-Chromatic & Temporal `BandingAnalyzer` (`fidelis band` + `fidelis check`)**: ITU-R BT.1886 Annex 1 physical-nit Barten CSF JND modeling across achromatic luma and mesopic `RG`/`BY` chroma channels, raw unblurred `4x4` cell bald-plateau topology (separating grain/dither directly at the pixel level), 4-direction 3-ribbon (`20x4 px`) edge-blocked staircase marching up to `192 px`, and shot-cut-aware GOP contour flicker detection. Runs standalone (blind 1-to-N or `--ref` differential) with frame-range exports for AviSynth `ReplaceFramesSimple` (`--ranges`) and built-in AviSynth+ `ConditionalReader` (`--conditionalreader`), and flags encoder-introduced banding inside `fidelis check`.
 - **Native AviSynth+ 3.7 (`.avs`) & Frame-Exact Container Support**:
   - Dynamically loads `avisynth.dll` (`C` ABI) directly, reading 8/10/12/14/16-bit planar YUV/RGB and AviSynth+ v8+ ITU-T H.273 frame properties (`_Matrix`, `_Transfer`, `_Primaries`, `_ColorRange`).
   - Opens `.mkv`/`.mp4` via in-memory `BestSource` (`cachemode=0`, zero disk index clutter) / `L-SMASH` / `FFMS2`, with automatic FFmpeg stream and native `.y4m` fallback.
@@ -111,8 +111,8 @@ fidelis check source.mkv enc1.mkv enc2.mkv
 # Rapid sample check (every 10th frame, first 200 samples)
 fidelis check source.avs enc1.mkv enc2.mkv --every 10 --frames 200
 
-# Detect banded scenes in a Blu-ray source or deband script and export AviSynth ReplaceFramesSimple ranges
-fidelis band source.avs --ranges ranges.txt --log --json band.json
+# Detect banded scenes in a Blu-ray source or deband script and export ReplaceFramesSimple / ConditionalReader ranges
+fidelis band source.avs --ranges ranges.txt --conditionalreader --log --json band.json
 
 # Isolate encoder-introduced banding against a source with per-frame CSV trace
 fidelis band enc1.mkv enc2.mkv --ref source.avs --ranges intro_ranges/ --trace trace.csv

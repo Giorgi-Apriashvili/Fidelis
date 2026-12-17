@@ -131,6 +131,40 @@ Each detected range is written as `<start_frame> <end_frame>` followed by an inl
 
 Because AviSynth `ReplaceFramesSimple(clip, debanded, filename="ranges.txt")` parses `start end` pairs and ignores `#` comments, the exported file works both as a readable `[range][severity]` table and as a direct scene-deband mapping list. When `<dir>` is a directory (or multiple inputs are given with a directory path), one `<stem>_fidelis_ranges.txt` file is written per input.
 
+### `--conditionalreader [file|dir]` Export (AviSynth+ `ConditionalReader`)
+
+Exports a plain-text boolean file for the built-in AviSynth+ `ConditionalReader` and `ConditionalFilter` core filters (requiring no external plugins). Leading `#` comments document the input, mode, threshold, usage snippet, and per-range metrics, followed by `Type Bool`, `Default False`, and inclusive frame entries (`R <start> <end> True` for multi-frame ranges, `<frame> True` for single-frame hits):
+
+```text
+# Fidelis v0.1.0 AviSynth+ ConditionalReader Banding Ranges
+# Input: source.avs | Mode: Blind | Threshold: 1.00 JND | Ranges: 2
+# AviSynth+ usage:
+#   ConditionalFilter(src, debanded, src, "IsBanded")
+#   ConditionalReader("source_fidelis_conditionalreader.txt", "IsBanded", false)
+# Detected ranges (Start-End | Len | Start-End Time | MeanSev | PeakSev | Score | Area% | Diagnosis):
+#   120-239 |  120f | 00:00:05.005-00:00:09.968 | sev 3.40 (peak 4.92) | score 70.48 | area 18.2% | Dark shadow luma banding
+#   840-935 |   96f | 00:00:35.035-00:00:38.997 | sev 2.55 (peak 3.75) | score 77.86 | area 14.0% | 4:2:0 chroma gradient banding
+Type Bool
+Default False
+
+R 120 239 True
+R 840 935 True
+```
+
+Example AviSynth+ script applying selective debanding only to flagged ranges:
+
+```avisynth
+src = ...
+debanded = src.neo_f3kdb(...)  # your deband filter chain
+ConditionalFilter(src, debanded, src, "IsBanded")
+ConditionalReader("source_fidelis_conditionalreader.txt", "IsBanded", false)
+```
+
+Notes:
+- Place `ConditionalReader` **after** `ConditionalFilter` in the script because AviSynth pulls frames bottom-up (`ConditionalReader` sets `IsBanded` before requesting the frame from `ConditionalFilter`). Classic 6-argument `ConditionalFilter(src, debanded, src, "IsBanded", "==", "true")` is also supported.
+- If using AviSynth+ multithreading (`Prefetch(N)`), apply `Prefetch` upstream of `ConditionalFilter`/`ConditionalReader` so worker threads do not race on the runtime variable.
+- Omitting `[file|dir]` writes `<stem>_fidelis_conditionalreader.txt` next to each input. Passing a directory writes `<dir>/<stem>_fidelis_conditionalreader.txt` per input. Because AviSynth `ConditionalReader` allows only one `Type` header per file, passing a single filename with multiple inputs writes `<target_stem>_<input_stem><ext>` per input. Alias: `--conditional-reader`.
+
 ### `--trace <file.csv>` Export
 
 Writes per-frame timeline data with columns:

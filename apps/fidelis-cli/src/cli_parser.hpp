@@ -26,6 +26,8 @@ struct ParsedArgs {
   bool write_log = false;
   std::optional<std::filesystem::path> log_out;
   std::optional<std::filesystem::path> ranges_out;
+  bool write_conditional_reader = false;
+  std::optional<std::filesystem::path> conditional_reader_out;
   std::optional<std::filesystem::path> trace_out;
   double band_threshold_jnd = 1.0;
   bool no_progress = false;
@@ -163,6 +165,21 @@ inline std::expected<ParsedArgs, std::string> parse_cli_args(int argc, char** ar
     } else if (a == "--ranges") {
       auto v = need_val(a); if (!v) return std::unexpected(v.error());
       out.ranges_out = std::filesystem::path(*v);
+    } else if (a == "--conditionalreader" || a == "--conditional-reader") {
+      out.write_conditional_reader = true;
+      if (i + 1 < argc) {
+        std::string_view nxt(argv[i + 1]);
+        if (nxt.empty()) return std::unexpected("Invalid empty path passed to --conditionalreader");
+        if (!nxt.starts_with("-") && !is_video_or_script_path(nxt)) {
+          out.conditional_reader_out = std::filesystem::path(argv[++i]);
+        }
+      }
+    } else if (a.starts_with("--conditionalreader=") || a.starts_with("--conditional-reader=")) {
+      const auto eq = a.find('=');
+      std::string_view val = a.substr(eq + 1);
+      if (val.empty()) return std::unexpected("Invalid empty path passed to --conditionalreader=");
+      out.write_conditional_reader = true;
+      out.conditional_reader_out = std::filesystem::path(val);
     } else if (a == "--trace") {
       auto v = need_val(a); if (!v) return std::unexpected(v.error());
       out.trace_out = std::filesystem::path(*v);

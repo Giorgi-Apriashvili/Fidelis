@@ -45,7 +45,7 @@ add_dependencies(test_cli_e2e fidelis)
 add_test(NAME test_cli_e2e COMMAND test_cli_e2e)
 
 add_executable(test_cli_band_e2e test_cli_band_e2e.cpp)
-target_link_libraries(test_cli_band_e2e PRIVATE fidelis-core)
+target_link_libraries(test_cli_band_e2e PRIVATE fidelis-core fidelis-io)
 target_compile_definitions(test_cli_band_e2e PRIVATE FIDELIS_CLI_PATH="$<TARGET_FILE:fidelis>")
 add_dependencies(test_cli_band_e2e fidelis)
 add_test(NAME test_cli_band_e2e COMMAND test_cli_band_e2e)
