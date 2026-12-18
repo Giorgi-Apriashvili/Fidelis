@@ -6,7 +6,7 @@ Technical reference for `fidelis lines` (aliases: `fidelis borders`, `fidelis di
 
 ```text
 =====================================================================================
-Fidelis v1.1.0 | Mode: Dirty-Lines Analysis (2 inputs, Auto-Crop: On)
+Fidelis v1.1.1 | Mode: Dirty-Lines Analysis (2 inputs, Auto-Crop: On)
 Compute: Vulkan (NVIDIA GeForce RTX 4090) + AVX2 (32T) | Threshold: 1.00 JND | Evaluated: 3600 frames
 Date: 2026-12-17 19:00:00
 =====================================================================================
@@ -25,7 +25,7 @@ Per-Edge Breakdown (source.mkv):
   Bottom    1px    1px   42.0%    1.48    -1.44    0.09  Dimmed / soft-matte edge
 
 Recommended AviSynth+ Repair (source.mkv):
-  # Fidelis v1.1.0 Dirty-Lines Repair (Preset: ContinuityFixer)
+  # Fidelis v1.1.1 Dirty-Lines Repair (Preset: ContinuityFixer)
   Crop(0, 138, -0, -138)  # detected active box 1920x804 (omit if already cropped)
   fix_1 = ContinuityFixer(left=0, top=1, right=0, bottom=1, radius=2)  # L0 T1 R0 B1
   fix_2 = FillMargins(0, 0, 0, 1)  # L0 T0 R0 B1

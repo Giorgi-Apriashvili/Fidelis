@@ -14,7 +14,7 @@
 #include <string>
 
 #ifndef FIDELIS_VERSION
-#define FIDELIS_VERSION "1.1.0"
+#define FIDELIS_VERSION "1.1.1"
 #endif
 
 namespace fidelis::grading {

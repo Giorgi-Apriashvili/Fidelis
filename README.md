@@ -105,8 +105,8 @@ cmake --build --preset release --target dist
 Tagging a release (`vX.Y.Z` matching `project(Fidelis VERSION X.Y.Z)` in `CMakeLists.txt`) triggers the GitHub Actions workflow to build and test both `msvc-release` and `clang-cl-release`, package the portable `.zip` and Inno Setup `-setup.exe`, generate `SHA256SUMS.txt`, and publish the GitHub Release automatically:
 
 ```powershell
-git tag v1.1.0
-git push origin main v1.1.0
+git tag v1.1.1
+git push origin main v1.1.1
 ```
 
 ---
