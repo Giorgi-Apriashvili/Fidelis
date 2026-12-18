@@ -14,6 +14,7 @@ Technical reference for `fidelis-gui.exe`, the native Windows Direct2D / DirectW
   fidelis gui Source.avs enc1.mkv enc2.mkv
   ```
 - Drag and drop `.avs`, `.vpy`, `.mkv`, `.mp4`, `.m2ts`, `.ts`, `.avi`, `.mov`, `.webm`, `.y4m`, or `.yuv` files onto the window at any time.
+- **In-App Self-Updater**: `fidelis-gui.exe` checks GitHub Releases asynchronously on startup (set `FIDELIS_NO_AUTO_UPDATE_CHECK=1` to disable) and whenever **`Check Update`** is clicked in the top-right header. When a newer release is available, the button changes to **`Update to vX.Y.Z`**; clicking it downloads the matching installer (`-setup.exe`) or portable archive (`.zip`), verifies its Windows CNG SHA-256 digest against `SHA256SUMS.txt`, closes `fidelis-gui.exe`, applies the upgrade in the background (preserving `vendor\`), and reopens `fidelis-gui.exe` automatically.
 - **Hardware & Runtime Fallbacks**: On CPUs lacking `AVX2 + FMA`, `fidelis-gui.exe` displays a native error dialog and exits cleanly before running SIMD code. In `Backend: Auto`, software Vulkan adapters are skipped, low-VRAM GPUs step batch size down (`8 -> 4 -> 2 -> 1`) or fall back cleanly to CPU AVX2 with a warning, and system AviSynth+ / `PATH` `ffmpeg` always take priority over bundled `vendor\` fallback binaries.
 
 ---

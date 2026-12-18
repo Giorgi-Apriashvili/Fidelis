@@ -35,7 +35,7 @@ Download the latest release from **[GitHub Releases](https://github.com/Giorgi-A
 
 ### Built-In Self-Updater
 
-Fidelis checks GitHub Releases and verifies every downloaded payload against `SHA256SUMS.txt` using Windows CNG SHA-256 before replacing any binary, refusing unverified or mismatched payloads and preserving any installed `vendor\` directory:
+Fidelis checks GitHub Releases and verifies every downloaded payload against `SHA256SUMS.txt` using Windows CNG SHA-256 before replacing any binary, refusing unverified or mismatched payloads and preserving any installed `vendor\` directory. Updates can be applied from the terminal (`fidelis update`) or directly inside `fidelis-gui.exe` via the top-right **`Check Update`** / **`Update to vX.Y.Z`** button (which verifies SHA-256, closes the app, runs the installer or portable swap, and reopens `fidelis-gui.exe`):
 
 ```powershell
 # Check if a newer release is available without modifying anything

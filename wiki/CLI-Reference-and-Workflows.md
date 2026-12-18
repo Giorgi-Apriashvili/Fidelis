@@ -135,6 +135,7 @@ Checks GitHub Releases for newer versions and verifies downloads with Windows CN
 
 - `fidelis update --check` — Reports whether a newer version is available without downloading or modifying files.
 - `fidelis update` — Downloads `SHA256SUMS.txt` and the matching release asset (`-setup.exe` for Inno Setup installs, `.zip` for portable installs), verifies SHA-256, and upgrades in place (refusing unverified or mismatched payloads with exit code `5`).
+- Updates can also be installed directly in `fidelis-gui.exe` via the top-right `Check Update` / `Update to vX.Y.Z` button, which runs the same SHA-256 verification before closing the app, installing the upgrade, and reopening `fidelis-gui.exe`.
 
 ---
 

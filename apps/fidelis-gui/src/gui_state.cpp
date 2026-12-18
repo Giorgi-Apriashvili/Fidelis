@@ -9,6 +9,10 @@
 #include <format>
 #include <sstream>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace fidelis::gui {
 
 namespace {
@@ -440,37 +444,193 @@ void GuiState::wait_for_worker() {
   }
 }
 
-void GuiState::start_update_check() {
-  if (update_checking_) return;
+void GuiState::start_update_check(bool silent_on_error) {
+  if (update_phase == GuiUpdatePhase::Checking ||
+      update_phase == GuiUpdatePhase::Downloading ||
+      update_phase == GuiUpdatePhase::ReadyToRestart) {
+    return;
+  }
   if (update_thread_.joinable()) update_thread_.join();
-  update_checking_ = true;
-  update_done_ = false;
-  update_status_label = "Checking...";
+  update_phase = GuiUpdatePhase::Checking;
+  update_silent_ = silent_on_error;
+  available_update.reset();
+  update_download_pct = -1;
+  update_restart_requested = false;
+  if (!silent_on_error) update_status_label = "Checking...";
+  {
+    std::lock_guard<std::mutex> lk(update_mtx_);
+    update_check_done_ = false;
+    pending_check_upd_ = std::unexpected("");
+  }
   update_thread_ = std::thread([this]() {
     auto res = core::update::check();
-    std::string msg = !res.has_value() ? "Update check failed"
-                    : res->available() ? std::format("v{} available (run 'fidelis update')", core::update::to_string(res->release.version))
-                                       : std::format("v{} (up to date)", core::update::to_string(res->current));
     std::lock_guard<std::mutex> lk(update_mtx_);
-    pending_update_msg_ = std::move(msg);
-    update_done_ = true;
+    pending_check_upd_ = std::move(res);
+    update_check_done_ = true;
   });
 }
 
-void GuiState::poll_update_check() {
-  if (!update_checking_) return;
-  std::string msg;
-  bool done = false;
+bool GuiState::start_update_install(std::optional<uint32_t> pid_override,
+                                    std::optional<std::filesystem::path> relaunch_exe_override) {
+  if (update_phase != GuiUpdatePhase::Available || !available_update.has_value()) return false;
+  if (is_running) {
+    status_message = "Finish or cancel the active scan before installing an update.";
+    return false;
+  }
+  if (update_thread_.joinable()) update_thread_.join();
+
+  // Release open media/AviSynth handles before preparing for shutdown & binary replacement.
+  insp_target_src_.reset();
+  insp_ref_src_.reset();
+  insp_target_path_.clear();
+  insp_ref_path_.clear();
+
+  const core::update::Check chk = *available_update;
+  const std::string ver = core::update::to_string(chk.release.version);
+  update_phase = GuiUpdatePhase::Downloading;
+  update_download_pct = 0;
+  update_restart_requested = false;
+  pending_install_pid_ = pid_override;
+  pending_relaunch_exe_ = std::move(relaunch_exe_override);
+  update_status_label = std::format("Downloading v{}...", ver);
+  status_message = std::format("Downloading Fidelis v{} and verifying SHA-256 checksum...", ver);
   {
     std::lock_guard<std::mutex> lk(update_mtx_);
-    if (update_done_) { msg = std::move(pending_update_msg_); done = true; }
+    update_dl_done_ = false;
+    pending_dl_got_ = 0;
+    pending_dl_total_ = 0;
+    pending_dl_dirty_ = false;
+    pending_verified_ = std::unexpected("");
   }
-  if (done) {
+  update_thread_ = std::thread([this, chk]() {
+    auto on_prog = [this](uint64_t got, uint64_t total) {
+      std::lock_guard<std::mutex> lk(update_mtx_);
+      pending_dl_got_ = got;
+      pending_dl_total_ = total;
+      pending_dl_dirty_ = true;
+    };
+    auto res = core::update::download_and_verify(chk, on_prog, false, false);
+    std::lock_guard<std::mutex> lk(update_mtx_);
+    pending_verified_ = std::move(res);
+    update_dl_done_ = true;
+  });
+  return true;
+}
+
+bool GuiState::poll_update_check() {
+  if (update_phase == GuiUpdatePhase::Checking) {
+    std::expected<core::update::Check, std::string> res = std::unexpected("");
+    bool done = false;
+    {
+      std::lock_guard<std::mutex> lk(update_mtx_);
+      if (update_check_done_) {
+        res = std::move(pending_check_upd_);
+        update_check_done_ = false;
+        done = true;
+      }
+    }
+    if (!done) return false;
     if (update_thread_.joinable()) update_thread_.join();
-    update_checking_ = false;
-    update_status_label = msg;
-    status_message = "Update: " + msg;
+    if (!res.has_value()) {
+      update_phase = GuiUpdatePhase::Idle;
+      if (update_silent_) {
+        update_status_label.clear();
+      } else {
+        update_status_label = "Update check failed";
+        status_message = "[ERROR] Update check failed: " + res.error();
+      }
+    } else if (res->available()) {
+      const std::string ver = core::update::to_string(res->release.version);
+      available_update = std::move(*res);
+      update_phase = GuiUpdatePhase::Available;
+      update_status_label = std::format("v{} available", ver);
+      if (!update_silent_) {
+        status_message = std::format("Fidelis v{} is available - click 'Update to v{}' to install and reopen.", ver, ver);
+      }
+    } else {
+      update_phase = GuiUpdatePhase::Idle;
+      update_status_label = std::format("v{} (up to date)", core::update::to_string(res->current));
+      if (!update_silent_) status_message = "Update: " + update_status_label;
+    }
+    return true;
   }
+
+  if (update_phase == GuiUpdatePhase::Downloading) {
+    bool prog_dirty = false;
+    uint64_t got = 0, total = 0;
+    bool done = false;
+    std::expected<core::update::VerifiedPayload, std::string> verified = std::unexpected("");
+    {
+      std::lock_guard<std::mutex> lk(update_mtx_);
+      if (pending_dl_dirty_) {
+        prog_dirty = true;
+        got = pending_dl_got_;
+        total = pending_dl_total_;
+        pending_dl_dirty_ = false;
+      }
+      if (update_dl_done_) {
+        verified = std::move(pending_verified_);
+        update_dl_done_ = false;
+        done = true;
+      }
+    }
+    const std::string ver = available_update.has_value()
+                                ? core::update::to_string(available_update->release.version)
+                                : "";
+    bool changed = false;
+    if (prog_dirty) {
+      changed = true;
+      const double got_mb = static_cast<double>(got) / (1024.0 * 1024.0);
+      if (total > 0) {
+        update_download_pct = static_cast<int>(std::min<uint64_t>(100, (got * 100) / total));
+        const double tot_mb = static_cast<double>(total) / (1024.0 * 1024.0);
+        update_status_label = std::format("Downloading v{} ({}%)", ver, update_download_pct);
+        status_message = std::format("Downloading Fidelis v{}... {:.1f} / {:.1f} MB ({}%)",
+                                     ver, got_mb, tot_mb, update_download_pct);
+      } else {
+        update_download_pct = -1;
+        update_status_label = std::format("Downloading v{} ({:.1f} MB)", ver, got_mb);
+        status_message = std::format("Downloading Fidelis v{}... {:.1f} MB", ver, got_mb);
+      }
+    }
+    if (!done) return changed;
+
+    if (update_thread_.joinable()) update_thread_.join();
+    if (!verified.has_value()) {
+      update_phase = GuiUpdatePhase::Available;
+      update_download_pct = -1;
+      update_status_label = std::format("v{} available", ver);
+      status_message = "[ERROR] Update failed: " + verified.error();
+      return true;
+    }
+
+#ifdef _WIN32
+    const uint32_t pid = pending_install_pid_.value_or(static_cast<uint32_t>(GetCurrentProcessId()));
+#else
+    const uint32_t pid = pending_install_pid_.value_or(0u);
+#endif
+    const std::filesystem::path relaunch =
+        pending_relaunch_exe_.has_value() ? *pending_relaunch_exe_ : core::update::self_exe_path();
+    auto launched = core::update::launch_verified_gui_update(*verified, pid, relaunch);
+    if (!launched.has_value()) {
+      std::error_code ec;
+      std::filesystem::remove_all(verified->temp_dir, ec);
+      update_phase = GuiUpdatePhase::Available;
+      update_download_pct = -1;
+      update_status_label = std::format("v{} available", ver);
+      status_message = "[ERROR] Update launch failed: " + launched.error();
+      return true;
+    }
+
+    update_phase = GuiUpdatePhase::ReadyToRestart;
+    update_download_pct = 100;
+    update_restart_requested = true;
+    update_status_label = std::format("Installing v{}...", ver);
+    status_message = std::format("Verified SHA-256. Closing Fidelis to install v{} and reopen...", ver);
+    return true;
+  }
+
+  return false;
 }
 
 }  // namespace fidelis::gui

@@ -71,6 +71,7 @@ add_test(NAME test_update COMMAND test_update)
 if(WIN32)
   add_executable(test_gui_model test_gui_model.cpp)
   target_link_libraries(test_gui_model PRIVATE fidelis-gui-core)
+  target_compile_definitions(test_gui_model PRIVATE FIDELIS_CMAKE_PATH="${CMAKE_COMMAND}")
   add_test(NAME test_gui_model COMMAND test_gui_model)
 
   add_executable(test_gui_render test_gui_render.cpp)

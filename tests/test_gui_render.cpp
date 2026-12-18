@@ -128,6 +128,18 @@ FIDELIS_TEST(headless_direct2d_wic_render_and_hit_dispatch) {
     REQUIRE(app.panels().dip_to_image_pixel(640.0f, 150.0f, app.state(), ix, iy));
     REQUIRE(ix >= 0 && iy >= 0);
 
+    // Verify dynamic "Update to vX.Y.Z" header action renders and hit-tests cleanly
+    fidelis::core::update::Check mock_chk;
+    mock_chk.current = {1, 1, 0};
+    mock_chk.release.tag = "v99.0.0";
+    mock_chk.release.version = {99, 0, 0};
+    app.state().available_update = mock_chk;
+    app.state().update_phase = GuiUpdatePhase::Available;
+    app.state().update_status_label = "v99.0.0 available";
+    draw_once();
+    auto h_upd = app.panels().hit_test(static_cast<float>(W) - 40.0f, 20.0f);
+    REQUIRE(h_upd.has_value() && h_upd->id == HitId::BtnCheckUpdate);
+
     // Verify offscreen WIC bitmap contains actual non-uniform rendered pixels
     {
       WICRect lock_r{0, 0, static_cast<INT>(W), static_cast<INT>(H)};

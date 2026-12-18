@@ -3,11 +3,15 @@
 #include "fidelis_test.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -278,4 +282,126 @@ FIDELIS_TEST(gui_state_precheck_category_cr_mapping_overrides_and_async_runs) {
   REQUIRE(st.export_trace_csv(dir / "dl.csv").has_value());
 
   fs::remove_all(dir);
+}
+
+FIDELIS_TEST(gui_state_update_check_tamper_recovery_and_restart_handoff) {
+#ifdef _WIN32
+  const fs::path root = fs::temp_directory_path() / "fidelis_gui_state_update_test";
+  fs::remove_all(root);
+  const fs::path inst_dir = root / "install";
+  const fs::path stage_dir = root / "stage";
+  const fs::path srv_dir = root / "server";
+  fs::create_directories(inst_dir);
+  fs::create_directories(stage_dir);
+  fs::create_directories(srv_dir);
+
+  {
+    std::ofstream(inst_dir / "fidelis.exe", std::ios::binary) << "OLD_CLI";
+    std::ofstream(inst_dir / "fidelis-gui.exe", std::ios::binary) << "OLD_GUI";
+    std::ofstream(stage_dir / "fidelis.exe", std::ios::binary) << "NEW_CLI_GUI_TEST";
+    std::ofstream(stage_dir / "fidelis-gui.exe", std::ios::binary) << "NEW_GUI_GUI_TEST";
+  }
+  auto new_gui_hash = fidelis::core::update::sha256_file(stage_dir / "fidelis-gui.exe");
+  REQUIRE(new_gui_hash.has_value());
+
+  const fs::path zip_path = srv_dir / "fidelis-99.0.0-windows-x64.zip";
+  const std::string pack_cmd = "\"cd /d \"" + stage_dir.string() + "\" && \"" + std::string(FIDELIS_CMAKE_PATH) +
+                               "\" -E tar cf \"" + zip_path.string() + "\" --format=zip -- fidelis.exe fidelis-gui.exe 2>&1\"";
+  FILE* fp = _popen(pack_cmd.c_str(), "r");
+  REQUIRE(fp != nullptr);
+  char buf[256];
+  while (std::fgets(buf, sizeof(buf), fp)) {}
+  REQUIRE(_pclose(fp) == 0 && fs::exists(zip_path));
+  const uint64_t zip_sz = fs::file_size(zip_path);
+  auto zip_hash = fidelis::core::update::sha256_file(zip_path);
+  REQUIRE(zip_hash.has_value());
+
+  auto to_file_url = [](const fs::path& p) {
+    std::string s = fs::absolute(p).generic_string();
+    std::string enc;
+    for (char c : s) { if (c == ' ') enc += "%20"; else enc.push_back(c); }
+    return "file:///" + enc;
+  };
+  const fs::path sums_path = srv_dir / "SHA256SUMS.txt";
+  auto write_sums = [&](const std::string& h) {
+    std::ofstream ofs(sums_path, std::ios::binary | std::ios::trunc);
+    ofs << h << "  fidelis-99.0.0-windows-x64.zip\n";
+  };
+  const fs::path latest_path = srv_dir / "latest.json";
+  {
+    std::ofstream ofs(latest_path, std::ios::binary);
+    ofs << "{\n"
+        << "  \"tag_name\": \"v99.0.0\",\n"
+        << "  \"html_url\": \"https://github.com/Giorgi-Apriashvili/Fidelis/releases/tag/v99.0.0\",\n"
+        << "  \"assets\": [\n"
+        << "    {\"name\": \"fidelis-99.0.0-windows-x64.zip\", \"size\": " << zip_sz
+        << ", \"browser_download_url\": \"" << to_file_url(zip_path) << "\"},\n"
+        << "    {\"name\": \"SHA256SUMS.txt\", \"browser_download_url\": \"" << to_file_url(sums_path) << "\"}\n"
+        << "  ]\n"
+        << "}\n";
+  }
+
+  struct EnvGuard {
+    std::string key, prev;
+    bool had = false;
+    EnvGuard(std::string k, const std::string& v) : key(std::move(k)) {
+      if (const char* o = std::getenv(key.c_str())) { had = true; prev = o; }
+      _putenv_s(key.c_str(), v.c_str());
+    }
+    ~EnvGuard() { _putenv_s(key.c_str(), had ? prev.c_str() : ""); }
+  } env("FIDELIS_UPDATE_API", to_file_url(latest_path));
+
+  GuiState st;
+  st.start_update_check(false);
+  for (int i = 0; i < 200 && st.update_phase == GuiUpdatePhase::Checking; ++i) {
+    st.poll_update_check();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  REQUIRE(st.update_phase == GuiUpdatePhase::Available);
+  REQUIRE(st.available_update.has_value());
+  st.available_update->mode = fidelis::core::update::InstallMode::portable;
+  REQUIRE(st.update_status_label == "v99.0.0 available");
+
+  // 1. Refuse install while a scan is active
+  st.is_running = true;
+  REQUIRE(!st.start_update_install(0, inst_dir / "noop.cmd"));
+  st.is_running = false;
+
+  // 2. Tampered SHA256SUMS.txt keeps app open and reverts to Available so user can retry
+  write_sums(std::string(64, 'a'));
+  REQUIRE(st.start_update_install(0, inst_dir / "noop.cmd"));
+  for (int i = 0; i < 300 && st.update_phase == GuiUpdatePhase::Downloading; ++i) {
+    st.poll_update_check();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  REQUIRE(st.update_phase == GuiUpdatePhase::Available);
+  REQUIRE(!st.update_restart_requested);
+  REQUIRE(st.status_message.find("checksum mismatch") != std::string::npos);
+
+  // 3. Valid SHA256SUMS.txt launches detached updater, requests clean window close, and swaps binaries
+  const fs::path marker = inst_dir / "reopened.marker";
+  const fs::path noop_cmd = inst_dir / "noop.cmd";
+  {
+    std::ofstream ofs(noop_cmd, std::ios::binary);
+    ofs << "@echo OK>\"" << marker.string() << "\"\r\n";
+  }
+  write_sums(*zip_hash);
+  REQUIRE(st.start_update_install(0, noop_cmd));
+  for (int i = 0; i < 300 && st.update_phase == GuiUpdatePhase::Downloading; ++i) {
+    st.poll_update_check();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  REQUIRE(st.update_phase == GuiUpdatePhase::ReadyToRestart);
+  REQUIRE(st.update_restart_requested);
+
+  bool done = false;
+  for (int i = 0; i < 150; ++i) {
+    std::error_code ec;
+    if (fs::exists(marker, ec)) { done = true; break; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  REQUIRE(done);
+  REQUIRE(*fidelis::core::update::sha256_file(inst_dir / "fidelis-gui.exe") == *new_gui_hash);
+  fs::remove_all(root);
+#endif
 }

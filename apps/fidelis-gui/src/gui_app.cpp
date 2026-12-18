@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 
 namespace fidelis::gui {
@@ -58,6 +59,9 @@ bool GuiApp::init_window(HINSTANCE hinst, int ncmdshow, const std::vector<std::f
   ShowWindow(hwnd_, ncmdshow);
   UpdateWindow(hwnd_);
   SetTimer(hwnd_, kPollTimerId, 33, nullptr);
+  if (std::getenv("FIDELIS_NO_AUTO_UPDATE_CHECK") == nullptr) {
+    state_.start_update_check(true);
+  }
   return true;
 }
 
@@ -150,7 +154,13 @@ bool GuiApp::dispatch_hit(const HitRegion& hr, bool allow_dialogs) {
       state_.refresh_inspector_sources(true);
       return true;
     case HitId::BtnCheckUpdate:
-      if (allow_dialogs) state_.start_update_check();
+      if (allow_dialogs) {
+        if (state_.update_phase == GuiUpdatePhase::Available) {
+          state_.start_update_install();
+        } else if (state_.update_phase == GuiUpdatePhase::Idle) {
+          state_.start_update_check(false);
+        }
+      }
       return true;
     case HitId::BtnBrowseRef:
       if (allow_dialogs) {

@@ -3,6 +3,7 @@
 #include "frame_renderer.hpp"
 #include "gui_exports.hpp"
 
+#include "fidelis/core/update.hpp"
 #include "fidelis/grading/banding_analyzer.hpp"
 #include "fidelis/grading/conditional_reader_export.hpp"
 #include "fidelis/grading/dirty_lines_analyzer.hpp"
@@ -27,6 +28,14 @@ enum class EditField : uint8_t {
   None = 0,
   CrVarName = 1,
   CropText = 2
+};
+
+enum class GuiUpdatePhase : uint8_t {
+  Idle = 0,
+  Checking = 1,
+  Available = 2,
+  Downloading = 3,
+  ReadyToRestart = 4
 };
 
 struct GuiState {
@@ -84,6 +93,10 @@ struct GuiState {
   std::string input_validation_error;
   std::string detected_gpu_label = "Detecting...";
   std::string update_status_label;
+  GuiUpdatePhase update_phase = GuiUpdatePhase::Idle;
+  std::optional<core::update::Check> available_update;
+  int update_download_pct = -1;
+  bool update_restart_requested = false;
   bool async_preview_mode = false;
   bool preview_loading = false;
 
@@ -152,8 +165,10 @@ struct GuiState {
   [[nodiscard]] std::expected<void, std::string> export_json(const std::filesystem::path& path) const;
   [[nodiscard]] std::expected<void, std::string> export_trace_csv(const std::filesystem::path& path) const;
 
-  void start_update_check();
-  void poll_update_check();
+  void start_update_check(bool silent_on_error = false);
+  bool start_update_install(std::optional<uint32_t> pid_override = std::nullopt,
+                            std::optional<std::filesystem::path> relaunch_exe_override = std::nullopt);
+  bool poll_update_check();
 
  private:
   std::optional<std::filesystem::path> resolve_active_target_path() const;
@@ -182,9 +197,16 @@ struct GuiState {
 
   std::thread update_thread_;
   std::mutex update_mtx_;
-  bool update_checking_ = false;
-  bool update_done_ = false;
-  std::string pending_update_msg_;
+  bool update_silent_ = false;
+  bool update_check_done_ = false;
+  std::expected<core::update::Check, std::string> pending_check_upd_{std::unexpected("")};
+  bool update_dl_done_ = false;
+  uint64_t pending_dl_got_ = 0;
+  uint64_t pending_dl_total_ = 0;
+  bool pending_dl_dirty_ = false;
+  std::expected<core::update::VerifiedPayload, std::string> pending_verified_{std::unexpected("")};
+  std::optional<uint32_t> pending_install_pid_;
+  std::optional<std::filesystem::path> pending_relaunch_exe_;
 
   struct PreviewLoadResult {
     uint64_t req_id = 0;

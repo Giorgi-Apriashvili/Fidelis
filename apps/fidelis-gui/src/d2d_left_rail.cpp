@@ -106,9 +106,28 @@ void GuiPanels::render_header(const DrawCtx& ctx, D2D1_SIZE_F sz, const GuiState
   ctx.button(D2D1::RectF(550.0f, 7.0f, 668.0f, 37.0f), "Dirty Lines",
              HitId::TabLines, 0, 0, state.active_tab == ActiveTab::Lines);
 
-  const float upd_w = 104.0f;
+  std::string upd_label = "Check Update";
+  float upd_w = 108.0f;
+  bool upd_active = false;
+  D2D1_COLOR_F upd_accent = theme::kCyan;
+  if (state.update_phase == GuiUpdatePhase::Available && state.available_update.has_value()) {
+    upd_label = std::format("Update to v{}", core::update::to_string(state.available_update->release.version));
+    upd_w = 132.0f;
+    upd_active = true;
+    upd_accent = theme::kEmerald;
+  } else if (state.update_phase == GuiUpdatePhase::Checking) {
+    upd_label = "Checking...";
+  } else if (state.update_phase == GuiUpdatePhase::Downloading ||
+             state.update_phase == GuiUpdatePhase::ReadyToRestart) {
+    upd_label = (state.update_download_pct >= 0)
+                    ? std::format("Updating {}%", state.update_download_pct)
+                    : std::string("Updating...");
+    upd_w = 118.0f;
+    upd_active = true;
+    upd_accent = theme::kAmber;
+  }
   const D2D1_RECT_F upd_r = D2D1::RectF(sz.width - upd_w - 12.0f, 8.0f, sz.width - 12.0f, 36.0f);
-  ctx.button(upd_r, "Check Update", HitId::BtnCheckUpdate);
+  ctx.button(upd_r, upd_label, HitId::BtnCheckUpdate, 0, 0, upd_active, upd_accent);
 
   const std::string right_info = state.update_status_label.empty()
                                      ? state.detected_gpu_label

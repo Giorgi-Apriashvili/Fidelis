@@ -52,8 +52,12 @@ LRESULT GuiApp::on_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == kPollTimerId) {
         const bool active = state_.poll_worker();
         const bool prev_done = state_.poll_preview();
-        state_.poll_update_check();
-        if (active || prev_done) InvalidateRect(hwnd, nullptr, FALSE);
+        const bool upd_changed = state_.poll_update_check();
+        if (state_.update_restart_requested) {
+          DestroyWindow(hwnd);
+          return 0;
+        }
+        if (active || prev_done || upd_changed) InvalidateRect(hwnd, nullptr, FALSE);
       }
       return 0;
     case WM_DROPFILES: {
