@@ -68,6 +68,13 @@ struct JVal {
     const auto* v = find(k);
     return (v && v->kind == Kind::Str) ? std::optional<std::string>(v->str) : std::nullopt;
   }
+  std::optional<uint64_t> uint_of(std::string_view k) const noexcept {
+    const auto* v = find(k);
+    if (!v || v->kind != Kind::Num || v->str.empty()) return std::nullopt;
+    uint64_t out = 0;
+    const auto [p, ec] = std::from_chars(v->str.data(), v->str.data() + v->str.size(), out);
+    return (ec == std::errc{} && p == v->str.data() + v->str.size()) ? std::optional<uint64_t>(out) : std::nullopt;
+  }
 };
 
 struct JParser {
@@ -179,7 +186,7 @@ struct JParser {
         while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
       }
       if (pos == start) return std::unexpected("invalid number");
-      JVal v; v.kind = JVal::Kind::Num; return v;
+      JVal v; v.kind = JVal::Kind::Num; v.str = std::string(s.substr(start, pos - start)); return v;
     }
     return std::unexpected("unexpected token in JSON");
   }
@@ -288,7 +295,7 @@ std::expected<Release, std::string> parse_release(std::string_view json_text, st
       if (!nm || !dl) continue;
       auto api_u = a.str_of("url");
       if (api_u && !is_api_asset_url(*api_u, api)) api_u.reset();
-      r.assets.push_back({std::move(*nm), std::move(*dl), api_u.value_or("")});
+      r.assets.push_back({std::move(*nm), std::move(*dl), api_u.value_or(""), a.uint_of("size").value_or(0)});
     }
   }
   return r;

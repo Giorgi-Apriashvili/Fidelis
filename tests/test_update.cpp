@@ -1,12 +1,18 @@
 #include "fidelis/core/update.hpp"
 #include "fidelis_test.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace fidelis::core::update;
@@ -80,6 +86,7 @@ FIDELIS_TEST(release_json_parsing_and_error_diagnostics) {
     "assets": [
       {
         "name": "fidelis-0.2.0-windows-x64.zip",
+        "size": 2064280,
         "browser_download_url": "https://github.com/Giorgi-Apriashvili/Fidelis/releases/download/v0.2.0/fidelis-0.2.0-windows-x64.zip",
         "url": "https://api.github.com/repos/Giorgi-Apriashvili/Fidelis/releases/assets/123456"
       },
@@ -100,6 +107,7 @@ FIDELIS_TEST(release_json_parsing_and_error_diagnostics) {
   const Asset* zip = find_asset(*rel, asset_name(rel->version, InstallMode::portable));
   const Asset* sums = find_asset(*rel, sums_asset_name);
   REQUIRE(zip != nullptr && sums != nullptr);
+  REQUIRE(zip->size_bytes == 2064280);
   REQUIRE(zip->api == "https://api.github.com/repos/Giorgi-Apriashvili/Fidelis/releases/assets/123456");
   REQUIRE(sums->api.empty());  // Cross-origin API URL must be discarded
 
@@ -271,6 +279,124 @@ FIDELIS_TEST(cli_e2e_portable_update_check_tamper_refusal_and_self_swap) {
   REQUIRE(out_ver.find("Fidelis ") != std::string::npos);
   REQUIRE(!fs::exists(inst_dir / "fidelis.exe.old"));
   REQUIRE(!fs::exists(inst_dir / "fidelis-gui.exe.old"));
+
+  fs::remove_all(root);
+#endif
+}
+
+FIDELIS_TEST(gui_update_download_verify_and_detached_close_install_reopen) {
+#ifdef _WIN32
+  const std::string ps_src = build_gui_update_script();
+  REQUIRE(ps_src.find("Wait-Process") != std::string::npos);
+  REQUIRE(ps_src.find("/VERYSILENT") != std::string::npos);
+  REQUIRE(ps_src.find("Start-Process -FilePath $RelaunchExe") != std::string::npos);
+
+  const fs::path cmake_bin = FIDELIS_CMAKE_PATH;
+  const fs::path root = fs::temp_directory_path() / "fidelis_gui_update_e2e_test";
+  fs::remove_all(root);
+  const fs::path inst_dir = root / "install";
+  const fs::path stage_dir = root / "stage";
+  const fs::path srv_dir = root / "server";
+  fs::create_directories(inst_dir);
+  fs::create_directories(stage_dir);
+  fs::create_directories(srv_dir);
+
+  const fs::path inst_cli = inst_dir / "fidelis.exe";
+  const fs::path inst_gui = inst_dir / "fidelis-gui.exe";
+  const fs::path new_cli = stage_dir / "fidelis.exe";
+  const fs::path new_gui = stage_dir / "fidelis-gui.exe";
+  {
+    std::ofstream(inst_cli, std::ios::binary) << "OLD_CLI_110";
+    std::ofstream(inst_gui, std::ios::binary) << "OLD_GUI_110";
+    std::ofstream(new_cli, std::ios::binary) << "NEW_CLI_9900_PAYLOAD";
+    std::ofstream(new_gui, std::ios::binary) << "NEW_GUI_9900_PAYLOAD";
+  }
+  auto new_cli_hash = sha256_file(new_cli);
+  auto new_gui_hash = sha256_file(new_gui);
+  REQUIRE(new_cli_hash.has_value() && new_gui_hash.has_value());
+
+  const fs::path zip_path = srv_dir / "fidelis-99.0.0-windows-x64.zip";
+  const std::string pack_cmd = "cd /d \"" + stage_dir.string() + "\" && \"" + cmake_bin.string() +
+                               "\" -E tar cf \"" + zip_path.string() + "\" --format=zip -- fidelis.exe fidelis-gui.exe";
+  auto [rc_pack, out_pack] = run_cmd_capture(pack_cmd);
+  REQUIRE(rc_pack == 0 && fs::exists(zip_path));
+  const uint64_t zip_sz = fs::file_size(zip_path);
+  auto zip_hash = sha256_file(zip_path);
+  REQUIRE(zip_hash.has_value());
+
+  const fs::path sums_path = srv_dir / "SHA256SUMS.txt";
+  auto write_sums = [&](const std::string& h) {
+    std::ofstream ofs(sums_path, std::ios::binary | std::ios::trunc);
+    ofs << h << "  fidelis-99.0.0-windows-x64.zip\n";
+  };
+  const fs::path latest_path = srv_dir / "latest.json";
+  {
+    std::ofstream ofs(latest_path, std::ios::binary);
+    ofs << "{\n"
+        << "  \"tag_name\": \"v99.0.0\",\n"
+        << "  \"html_url\": \"https://github.com/Giorgi-Apriashvili/Fidelis/releases/tag/v99.0.0\",\n"
+        << "  \"assets\": [\n"
+        << "    {\"name\": \"fidelis-99.0.0-windows-x64.zip\", \"size\": " << zip_sz
+        << ", \"browser_download_url\": \"" << to_file_url(zip_path) << "\"},\n"
+        << "    {\"name\": \"SHA256SUMS.txt\", \"browser_download_url\": \"" << to_file_url(sums_path) << "\"}\n"
+        << "  ]\n"
+        << "}\n";
+  }
+
+  EnvGuard env("FIDELIS_UPDATE_API", to_file_url(latest_path));
+  auto chk = check();
+  REQUIRE(chk.has_value() && chk->available());
+  chk->mode = InstallMode::portable;
+
+  // 1. Tampered SHA256SUMS.txt must fail with checksum mismatch and leave staging dir cleaned up
+  write_sums(std::string(64, 'f'));
+  auto bad = download_and_verify(*chk);
+  REQUIRE(!bad.has_value());
+  REQUIRE(bad.error().find("checksum mismatch") != std::string::npos);
+
+  // 2. Valid SHA256SUMS.txt returns VerifiedPayload and reports progress
+  write_sums(*zip_hash);
+  uint64_t seen_bytes = 0, seen_total = 0;
+  auto verified = download_and_verify(*chk, [&](uint64_t got, uint64_t tot) {
+    if (got > seen_bytes) seen_bytes = got;
+    if (tot > seen_total) seen_total = tot;
+  });
+  REQUIRE(verified.has_value());
+  REQUIRE(verified->sha256_hex == *zip_hash);
+  REQUIRE(fs::exists(verified->payload_path));
+  REQUIRE(seen_bytes > 0 && seen_total == zip_sz);
+
+  // 3. Detached close -> install -> reopen helper waits for a live child PID, swaps binaries, and relaunches
+  const fs::path marker = inst_dir / "relaunched.marker";
+  const fs::path probe_cmd = inst_dir / "relaunch_probe.cmd";
+  {
+    std::ofstream ofs(probe_cmd, std::ios::binary);
+    ofs << "@echo RELAUNCHED_OK>\"" << marker.string() << "\"\r\n";
+  }
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  std::wstring wait_cmd = L"cmd.exe /c ping -n 2 127.0.0.1 >nul";
+  REQUIRE(CreateProcessW(nullptr, wait_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+  const uint32_t child_pid = static_cast<uint32_t>(pi.dwProcessId);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+
+  auto launched = launch_verified_gui_update(*verified, child_pid, probe_cmd);
+  REQUIRE(launched.has_value());
+
+  bool reopened = false;
+  for (int i = 0; i < 150; ++i) {
+    std::error_code ec;
+    if (fs::exists(marker, ec)) { reopened = true; break; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  REQUIRE(reopened);
+  REQUIRE(*sha256_file(inst_cli) == *new_cli_hash);
+  REQUIRE(*sha256_file(inst_gui) == *new_gui_hash);
+  REQUIRE(!fs::exists(verified->temp_dir));
 
   fs::remove_all(root);
 #endif

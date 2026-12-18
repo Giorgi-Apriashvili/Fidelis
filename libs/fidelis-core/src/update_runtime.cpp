@@ -74,7 +74,10 @@ std::wstring quote_win_arg(std::wstring_view arg) {
 
 struct ProcResult { int exit_code = -1; std::string out; };
 
-std::expected<ProcResult, std::string> run_process(const std::vector<std::string>& argv, bool capture_stdout) {
+std::expected<ProcResult, std::string> run_process(const std::vector<std::string>& argv,
+                                                   bool capture_stdout,
+                                                   bool hide_window = false,
+                                                   const std::function<void()>& on_wait_tick = {}) {
   if (argv.empty()) return std::unexpected("empty command");
   std::wstring cmdline;
   for (size_t i = 0; i < argv.size(); ++i) {
@@ -88,14 +91,19 @@ std::expected<ProcResult, std::string> run_process(const std::vector<std::string
   if (capture_stdout) {
     if (!CreatePipe(&rd, &wr, &sa, 0)) return std::unexpected("CreatePipe failed");
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    si.dwFlags = STARTF_USESTDHANDLES;
+    si.dwFlags |= STARTF_USESTDHANDLES;
     si.hStdOutput = wr;
     si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
   }
+  if (hide_window) {
+    si.dwFlags |= STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+  }
   PROCESS_INFORMATION pi{};
+  const DWORD flags = hide_window ? CREATE_NO_WINDOW : 0;
   const BOOL ok = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, capture_stdout ? TRUE : FALSE,
-                                 0, nullptr, nullptr, &si, &pi);
+                                 flags, nullptr, nullptr, &si, &pi);
   if (wr) CloseHandle(wr);
   if (!ok) {
     const DWORD err = GetLastError();
@@ -103,13 +111,26 @@ std::expected<ProcResult, std::string> run_process(const std::vector<std::string
     return std::unexpected(std::format("failed to launch {} (Win32 error {})", argv[0], err));
   }
   ProcResult res;
-  if (rd) {
-    char buf[4096];
-    DWORD got = 0;
-    while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got > 0) res.out.append(buf, got);
-    CloseHandle(rd);
+  if (on_wait_tick) {
+    while (WaitForSingleObject(pi.hProcess, 80) == WAIT_TIMEOUT) {
+      on_wait_tick();
+    }
+    on_wait_tick();
+    if (rd) {
+      char buf[4096];
+      DWORD got = 0;
+      while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got > 0) res.out.append(buf, got);
+      CloseHandle(rd);
+    }
+  } else {
+    if (rd) {
+      char buf[4096];
+      DWORD got = 0;
+      while (ReadFile(rd, buf, sizeof(buf), &got, nullptr) && got > 0) res.out.append(buf, got);
+      CloseHandle(rd);
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
   }
-  WaitForSingleObject(pi.hProcess, INFINITE);
   DWORD code = 1;
   GetExitCodeProcess(pi.hProcess, &code);
   res.exit_code = static_cast<int>(code);
@@ -150,7 +171,10 @@ bool transient_curl(int code) noexcept {
   }
 }
 
-std::expected<void, std::string> curl_download(const Asset& asset, const std::filesystem::path& dst, bool progress) {
+std::expected<void, std::string> curl_download(const Asset& asset,
+                                               const std::filesystem::path& dst,
+                                               bool progress,
+                                               const DownloadProgressFn& on_progress = {}) {
   const int64_t stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch()).count();
   struct Leg { std::string url; bool api; std::vector<int> waits; };
@@ -171,8 +195,16 @@ std::expected<void, std::string> curl_download(const Asset& asset, const std::fi
                                     "-w", "%{http_code}", "-o", path_to_utf8(dst)};
       if (leg.api) { argv.emplace_back("-H"); argv.emplace_back("Accept: application/octet-stream"); }
       argv.push_back(url);
-      std::cout << std::flush;
-      auto ran = run_process(argv, true);
+      if (progress) std::cout << std::flush;
+      std::function<void()> tick;
+      if (on_progress) {
+        tick = [&]() {
+          std::error_code sz_ec;
+          const uint64_t cur = std::filesystem::exists(dst, sz_ec) ? std::filesystem::file_size(dst, sz_ec) : 0;
+          if (!sz_ec) on_progress(cur, asset.size_bytes);
+        };
+      }
+      auto ran = run_process(argv, true, !progress, tick);
       if (!ran) return std::unexpected(ran.error() + " (curl ships with Windows 10 1803+)");
       const int status = parse_http_status(ran->out);
       if (ran->exit_code == 0 && (status == 0 || (status >= 200 && status < 300))) return {};
@@ -239,7 +271,7 @@ std::expected<Check, std::string> check() {
     const std::string url = (i == 0) ? api : fresh_url(api, stamp, i + 1);
     auto ran = run_process({"curl", "-sSL", "--connect-timeout", "15", "--max-time", "60",
                             "-H", "Accept: application/vnd.github+json",
-                            "-w", "\nfidelis-status:%{http_code}", url}, true);
+                            "-w", "\nfidelis-status:%{http_code}", url}, true, true);
     if (!ran) return std::unexpected(ran.error() + " (curl ships with Windows 10 1803+)");
     const size_t at = ran->out.rfind(kMark);
     body = (at == std::string::npos) ? ran->out : ran->out.substr(0, at);
@@ -268,6 +300,212 @@ std::expected<Check, std::string> check() {
   const bool by_inst = loc.has_value() && same_dir(*loc + "\\bin", path_to_utf8(exe.parent_path()));
   return Check{parse_version(FIDELIS_VERSION).value_or(Version{}), std::move(*rel),
                by_inst ? InstallMode::installer : InstallMode::portable};
+#endif
+}
+
+std::expected<VerifiedPayload, std::string> download_and_verify(
+    const Check& chk,
+    const DownloadProgressFn& on_progress,
+    bool console_progress,
+    bool already_locked) {
+#ifndef _WIN32
+  (void)chk; (void)on_progress; (void)console_progress; (void)already_locked;
+  return std::unexpected("updates are only available on Windows");
+#else
+  const auto exe = self_exe_path();
+  if (exe.empty()) return std::unexpected("cannot determine running executable path");
+
+  HANDLE mtx = nullptr;
+  struct MtxGuard { HANDLE& h; ~MtxGuard() { if (h) CloseHandle(h); } } mtx_guard{mtx};
+  if (!already_locked) {
+    const std::wstring mname = L"Local\\fidelis.update." + utf8_to_wide(folder_key(path_to_utf8(exe.parent_path())));
+    mtx = CreateMutexW(nullptr, FALSE, mname.c_str());
+    if (!mtx || GetLastError() == ERROR_ALREADY_EXISTS) {
+      return std::unexpected("another Fidelis update is already running for this installation");
+    }
+  }
+
+  const auto& rel = chk.release;
+  const std::string name = asset_name(rel.version, chk.mode);
+  const Asset* asset = find_asset(rel, name);
+  const Asset* sums = find_asset(rel, sums_asset_name);
+  if (!asset) return std::unexpected(std::format("release {} has no {}", rel.tag, name));
+  if (!sums) {
+    return std::unexpected(std::format("release {} has no {}; refusing to install an unverified download",
+                                       rel.tag, sums_asset_name));
+  }
+
+  std::error_code ec;
+  const auto tmp = std::filesystem::temp_directory_path(ec) /
+                   std::format("fidelis-update-{}", folder_key(path_to_utf8(exe.parent_path())).substr(0, 16));
+  std::filesystem::remove_all(tmp, ec);
+  std::filesystem::create_directories(tmp, ec);
+  if (ec) return std::unexpected("cannot create temp directory: " + ec.message());
+  bool keep_tmp = false;
+  struct TmpCleanup {
+    std::filesystem::path d;
+    bool& keep;
+    ~TmpCleanup() { if (!keep) { std::error_code e; std::filesystem::remove_all(d, e); } }
+  } cleanup{tmp, keep_tmp};
+
+  if (console_progress) {
+    std::cout << std::format("downloading {} ({} install)\n", name,
+                             chk.mode == InstallMode::installer ? "installer" : "portable") << std::flush;
+  }
+  const auto sums_file = tmp / std::string(sums_asset_name);
+  const auto payload = tmp / path_from_utf8(name);
+  if (auto r = curl_download(*sums, sums_file, false); !r) return std::unexpected(r.error());
+  if (auto r = curl_download(*asset, payload, console_progress, on_progress); !r) return std::unexpected(r.error());
+
+  std::ifstream sfs(sums_file, std::ios::binary);
+  const std::string sums_txt((std::istreambuf_iterator<char>(sfs)), std::istreambuf_iterator<char>());
+  const auto expected = find_sha256(sums_txt, name);
+  if (!expected) return std::unexpected(std::format("{} has no entry for {}", sums_asset_name, name));
+  auto actual = sha256_file(payload);
+  if (!actual) return std::unexpected(actual.error());
+  if (*actual != *expected) {
+    return std::unexpected(std::format("checksum mismatch for {}: expected {}, got {}; nothing was changed",
+                                       name, *expected, *actual));
+  }
+  if (console_progress) {
+    std::cout << std::format("verified SHA-256 {}\n", *actual) << std::flush;
+  }
+
+  keep_tmp = true;
+  return VerifiedPayload{tmp, payload, *actual, rel, chk.mode};
+#endif
+}
+
+std::string build_gui_update_script() {
+  return
+      "param(\n"
+      "  [string]$Mode,\n"
+      "  [int]$PidToWait,\n"
+      "  [string]$PayloadPath,\n"
+      "  [string]$StageDir,\n"
+      "  [string]$DestDir,\n"
+      "  [string]$RelaunchExe\n"
+      ")\n"
+      "$ErrorActionPreference = 'Stop'\n"
+      "if ($PidToWait -gt 0) {\n"
+      "  try { Wait-Process -Id $PidToWait -Timeout 30 -ErrorAction SilentlyContinue } catch {}\n"
+      "}\n"
+      "Start-Sleep -Milliseconds 300\n"
+      "$ok = $false\n"
+      "if ($Mode -eq 'installer') {\n"
+      "  $logPath = Join-Path ([System.IO.Path]::GetTempPath()) 'fidelis-gui-setup.log'\n"
+      "  for ($attempt = 0; $attempt -lt 5 -and -not $ok; $attempt++) {\n"
+      "    $p = Start-Process -FilePath $PayloadPath -ArgumentList @(\n"
+      "      '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',\n"
+      "      '/CLOSEAPPLICATIONS', '/NORESTARTAPPLICATIONS',\n"
+      "      \"/LOG=$logPath\"\n"
+      "    ) -Wait -PassThru\n"
+      "    if ($p -and $p.ExitCode -eq 0) {\n"
+      "      $ok = $true\n"
+      "      Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue\n"
+      "    } else {\n"
+      "      Start-Sleep -Milliseconds 500\n"
+      "    }\n"
+      "  }\n"
+      "} else {\n"
+      "  Add-Type -AssemblyName System.IO.Compression.FileSystem\n"
+      "  $destRoot = [System.IO.Path]::GetFullPath($DestDir)\n"
+      "  if (-not $destRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {\n"
+      "    $destRoot += [System.IO.Path]::DirectorySeparatorChar\n"
+      "  }\n"
+      "  for ($attempt = 0; $attempt -lt 10 -and -not $ok; $attempt++) {\n"
+      "    try {\n"
+      "      foreach ($exeName in @('fidelis.exe', 'fidelis-gui.exe')) {\n"
+      "        $cur = Join-Path $destRoot $exeName\n"
+      "        $old = \"$cur.old\"\n"
+      "        if (Test-Path -LiteralPath $cur) {\n"
+      "          Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue\n"
+      "          Move-Item -LiteralPath $cur -Destination $old -Force\n"
+      "        }\n"
+      "      }\n"
+      "      $zip = [System.IO.Compression.ZipFile]::OpenRead($PayloadPath)\n"
+      "      try {\n"
+      "        foreach ($entry in $zip.Entries) {\n"
+      "          if ([string]::IsNullOrEmpty($entry.Name)) { continue }\n"
+      "          $target = [System.IO.Path]::GetFullPath((Join-Path $destRoot $entry.FullName))\n"
+      "          if (-not $target.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase)) { continue }\n"
+      "          $parent = Split-Path -Parent $target\n"
+      "          if ($parent -and -not (Test-Path -LiteralPath $parent)) {\n"
+      "            New-Item -ItemType Directory -Force -Path $parent | Out-Null\n"
+      "          }\n"
+      "          [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)\n"
+      "        }\n"
+      "      } finally {\n"
+      "        $zip.Dispose()\n"
+      "      }\n"
+      "      $ok = $true\n"
+      "    } catch {\n"
+      "      foreach ($exeName in @('fidelis.exe', 'fidelis-gui.exe')) {\n"
+      "        $cur = Join-Path $destRoot $exeName\n"
+      "        $old = \"$cur.old\"\n"
+      "        if ((-not (Test-Path -LiteralPath $cur)) -and (Test-Path -LiteralPath $old)) {\n"
+      "          Move-Item -LiteralPath $old -Destination $cur -Force -ErrorAction SilentlyContinue\n"
+      "        }\n"
+      "      }\n"
+      "      Start-Sleep -Milliseconds 400\n"
+      "    }\n"
+      "  }\n"
+      "}\n"
+      "if ($StageDir -and (Test-Path -LiteralPath $StageDir)) {\n"
+      "  Remove-Item -LiteralPath $PayloadPath -Force -ErrorAction SilentlyContinue\n"
+      "  Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue\n"
+      "}\n"
+      "if ($RelaunchExe -and (Test-Path -LiteralPath $RelaunchExe)) {\n"
+      "  Start-Process -FilePath $RelaunchExe -WorkingDirectory $DestDir\n"
+      "}\n";
+}
+
+std::expected<void, std::string> launch_verified_gui_update(
+    const VerifiedPayload& verified,
+    uint32_t pid_to_wait,
+    const std::filesystem::path& relaunch_exe) {
+#ifndef _WIN32
+  (void)verified; (void)pid_to_wait; (void)relaunch_exe;
+  return std::unexpected("GUI update launch requires Windows");
+#else
+  if (relaunch_exe.empty()) return std::unexpected("cannot determine GUI executable path for relaunch");
+  const auto ps_script = verified.temp_dir / "apply_gui_update.ps1";
+  {
+    std::ofstream ps(ps_script, std::ios::binary | std::ios::trunc);
+    if (!ps) return std::unexpected("cannot write GUI update helper script");
+    ps << build_gui_update_script();
+  }
+  const std::vector<std::wstring> args = {
+      L"powershell.exe", L"-NoProfile", L"-WindowStyle", L"Hidden",
+      L"-ExecutionPolicy", L"Bypass", L"-File", ps_script.native(),
+      L"-Mode", (verified.mode == InstallMode::installer ? L"installer" : L"portable"),
+      L"-PidToWait", std::to_wstring(pid_to_wait),
+      L"-PayloadPath", verified.payload_path.native(),
+      L"-StageDir", verified.temp_dir.native(),
+      L"-DestDir", relaunch_exe.parent_path().native(),
+      L"-RelaunchExe", relaunch_exe.native()};
+  std::wstring cmdline;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (i) cmdline.push_back(L' ');
+    cmdline += quote_win_arg(args[i]);
+  }
+  std::error_code ec;
+  const auto tmp_root = std::filesystem::temp_directory_path(ec);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  const BOOL ok = CreateProcessW(
+      nullptr, cmdline.data(), nullptr, nullptr, FALSE,
+      CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr,
+      tmp_root.empty() ? nullptr : tmp_root.native().c_str(), &si, &pi);
+  if (!ok) {
+    return std::unexpected(std::format("failed to launch GUI update helper (Win32 error {})", GetLastError()));
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return {};
 #endif
 }
 
@@ -306,43 +544,13 @@ int run(bool check_only) {
     return 0;
   }
 
+  auto verified = download_and_verify(*chk, {}, true, true);
+  if (!verified) { std::cerr << "[ERROR] " << verified.error() << "\n"; return exit_update_failed; }
+  struct TmpClean { std::filesystem::path d; ~TmpClean() { std::error_code e; std::filesystem::remove_all(d, e); } } clean{verified->temp_dir};
+  const auto& tmp = verified->temp_dir;
+  const auto& payload = verified->payload_path;
   const std::string name = asset_name(rel.version, chk->mode);
-  const Asset* asset = find_asset(rel, name);
-  const Asset* sums = find_asset(rel, sums_asset_name);
-  if (!asset) { std::cerr << std::format("[ERROR] release {} has no {}\n", rel.tag, name); return exit_update_failed; }
-  if (!sums) {
-    std::cerr << std::format("[ERROR] release {} has no {}; refusing to install an unverified download\n",
-                             rel.tag, sums_asset_name);
-    return exit_update_failed;
-  }
-
   std::error_code ec;
-  const auto tmp = std::filesystem::temp_directory_path(ec) /
-                   std::format("fidelis-update-{}", folder_key(path_to_utf8(exe.parent_path())).substr(0, 16));
-  std::filesystem::remove_all(tmp, ec);
-  std::filesystem::create_directories(tmp, ec);
-  if (ec) { std::cerr << "[ERROR] cannot create temp directory: " << ec.message() << "\n"; return exit_update_failed; }
-  struct TmpClean { std::filesystem::path d; ~TmpClean() { std::error_code e; std::filesystem::remove_all(d, e); } } clean{tmp};
-
-  std::cout << std::format("downloading {} ({} install)\n", name,
-                           chk->mode == InstallMode::installer ? "installer" : "portable") << std::flush;
-  const auto sums_file = tmp / std::string(sums_asset_name);
-  const auto payload = tmp / path_from_utf8(name);
-  if (auto r = curl_download(*sums, sums_file, false); !r) { std::cerr << "[ERROR] " << r.error() << "\n"; return exit_update_failed; }
-  if (auto r = curl_download(*asset, payload, true); !r) { std::cerr << "[ERROR] " << r.error() << "\n"; return exit_update_failed; }
-
-  std::ifstream sfs(sums_file, std::ios::binary);
-  const std::string sums_txt((std::istreambuf_iterator<char>(sfs)), std::istreambuf_iterator<char>());
-  const auto expected = find_sha256(sums_txt, name);
-  if (!expected) { std::cerr << std::format("[ERROR] {} has no entry for {}\n", sums_asset_name, name); return exit_update_failed; }
-  auto actual = sha256_file(payload);
-  if (!actual) { std::cerr << "[ERROR] " << actual.error() << "\n"; return exit_update_failed; }
-  if (*actual != *expected) {
-    std::cerr << std::format("[ERROR] checksum mismatch for {}: expected {}, got {}; nothing was changed\n",
-                             name, *expected, *actual);
-    return exit_update_failed;
-  }
-  std::cout << std::format("verified SHA-256 {}\n", *actual) << std::flush;
 
   auto move_aside = [](const std::filesystem::path& target) -> std::expected<std::filesystem::path, std::string> {
     auto old = target; old += ".old";
@@ -360,7 +568,7 @@ int run(bool check_only) {
   if (chk->mode == InstallMode::portable) {
     const auto unpacked = tmp / "unpacked";
     std::filesystem::create_directories(unpacked, ec);
-    auto untar = run_process({"tar", "-xf", path_to_utf8(payload), "-C", path_to_utf8(unpacked)}, true);
+    auto untar = run_process({"tar", "-xf", path_to_utf8(payload), "-C", path_to_utf8(unpacked)}, true, true);
     if (!untar || untar->exit_code != 0 || !std::filesystem::exists(unpacked / "fidelis.exe", ec)) {
       std::cerr << std::format("[ERROR] cannot extract {}\n", name);
       return exit_update_failed;

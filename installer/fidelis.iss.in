@@ -59,6 +59,9 @@ Type: dirifempty; Name: "{app}\bin\vendor"
 Type: dirifempty; Name: "{app}\bin"
 Type: dirifempty; Name: "{app}\assets"
 
+[Run]
+Filename: "{app}\bin\fidelis-gui.exe"; Description: "{cm:LaunchProgram,Fidelis}"; WorkingDir: "{app}\bin"; Flags: nowait postinstall skipifsilent
+
 [Code]
 // True when Dir is not yet an entry of the user PATH (whole-entry, case-insensitive match).
 function NeedsAddPath(Dir: string): Boolean;

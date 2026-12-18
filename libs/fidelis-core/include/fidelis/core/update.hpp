@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,6 +43,7 @@ struct Asset {
   std::string name;
   std::string url;  // browser_download_url
   std::string api;  // GitHub API asset URL (only kept when matching metadata origin)
+  uint64_t size_bytes = 0;
 };
 
 struct Release {
@@ -94,6 +96,35 @@ struct Check {
 };
 
 [[nodiscard]] std::expected<Check, std::string> check();
+
+struct VerifiedPayload {
+  std::filesystem::path temp_dir;
+  std::filesystem::path payload_path;
+  std::string sha256_hex;
+  Release release;
+  InstallMode mode = InstallMode::portable;
+};
+
+using DownloadProgressFn = std::function<void(uint64_t downloaded_bytes, uint64_t total_bytes)>;
+
+// Downloads SHA256SUMS.txt and the matching release asset into a staging directory and verifies
+// its Windows CNG SHA-256 digest before returning. Removes temp files on any error or mismatch.
+[[nodiscard]] std::expected<VerifiedPayload, std::string> download_and_verify(
+    const Check& chk,
+    const DownloadProgressFn& on_progress = {},
+    bool console_progress = false,
+    bool already_locked = false);
+
+// Builds the PowerShell helper that waits for the caller PID to exit, applies the verified
+// installer or portable archive update, cleans up staging files, and relaunches the GUI.
+[[nodiscard]] std::string build_gui_update_script();
+
+// Spawns a detached windowless helper running build_gui_update_script() so the GUI can exit,
+// install cleanly without locked files, and reopen automatically.
+[[nodiscard]] std::expected<void, std::string> launch_verified_gui_update(
+    const VerifiedPayload& verified,
+    uint32_t pid_to_wait,
+    const std::filesystem::path& relaunch_exe);
 
 // Executes `fidelis update [--check]`, printing progress and returning exit code (0 or 5).
 [[nodiscard]] int run(bool check_only);
